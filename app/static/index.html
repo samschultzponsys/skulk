@@ -176,6 +176,32 @@
   .dev .nm .host { color: var(--muted); font-size: 0.82em; margin-left: 6px; }
   .dev .mac { color: var(--muted); font-size: 0.82em; min-width: 9em; }
   .dev .badges { display: flex; gap: 5px; }
+  .dev .mac .vendor { margin-left: 8px; color: var(--text); opacity: 0.75; }
+  .dev .mac .vendor.private { font-style: italic; opacity: 0.6; }
+  /* pool usage chip + subnet map */
+  .usage { display: inline-flex; align-items: center; gap: 6px; background: none; border: 1px solid var(--border);
+           border-radius: 999px; padding: 2px 9px; font-size: 0.72em; color: var(--muted); }
+  button.usage { cursor: pointer; }
+  .usage .bar { width: 46px; height: 6px; border-radius: 3px; background: var(--border); overflow: hidden; display: inline-block; }
+  .usage .bar i { display: block; height: 100%; }
+  .usage.hot { color: var(--accent-2); border-color: var(--accent-2); }
+  .usage.full { color: var(--danger); border-color: var(--danger); }
+  .ipmap { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 3px; margin: 10px 0; }
+  .ipcell { aspect-ratio: 1; border-radius: 4px; font-size: 0.58em; padding: 0; min-width: 0;
+            display: flex; align-items: center; justify-content: center; color: var(--muted);
+            background: transparent; border: 1px solid var(--border); cursor: pointer; }
+  .ipcell.used { color: #fff; border-color: transparent; }
+  .ipcell.skip { background: repeating-linear-gradient(45deg, var(--border) 0 3px, transparent 3px 7px); }
+  .ipcell.edge { opacity: 0.25; cursor: default; }
+  .ipcell.res { box-shadow: inset 0 0 0 2px var(--accent-2); }
+  .ipcell.dup { box-shadow: inset 0 0 0 2px var(--danger); }
+  .ipcell.sel { outline: 2px solid var(--text); outline-offset: 1px; }
+  .map-legend { display: flex; flex-wrap: wrap; gap: 6px 14px; font-size: 0.7em; color: var(--muted); }
+  .map-legend span { display: inline-flex; align-items: center; gap: 5px; }
+  .map-legend i { width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--border); display: inline-block; }
+  .map-info { min-height: 2.6em; font-size: 0.8em; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  .free-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.8em; }
+  .free-list button { font-family: var(--mono, monospace); }
   .tag {
     font-size: 0.68em; padding: 2px 7px; border-radius: 5px;
     border: 1px solid var(--border); color: var(--muted);
@@ -590,6 +616,7 @@ function App() {
   const [overPool, setOverPool] = useState(null);
   const [editDevice, setEditDevice] = useState(null);
   const [editPool, setEditPool] = useState(null);
+  const [mapPool, setMapPool] = useState(null);
   const [showSettings, setShowSettings] = useState(false);   // false or a tab id
   const [toast, setToast] = useState(null);
   const [newItem, setNewItem] = useState("");
@@ -717,6 +744,7 @@ function App() {
       if (r.moved) bits.push(`${r.moved} → Unallocated`);
       if (r.pruned) bits.push(`${r.pruned} pruned`);
       if (r.skipped) bits.push(`${r.skipped} excluded`);
+      if (r.alerts) bits.push(`${r.alerts} alert${r.alerts>1?"s":""} sent`);
       flash(`Synced (${r.mode}): ${bits.join(", ")}`);
       load();
     } else {
@@ -881,6 +909,7 @@ function App() {
           onDrop={onDrop}
           onEditDevice={setEditDevice}
           onEditPool={setEditPool}
+          onMap={setMapPool}
           settings={s} isMobile={isMobile}
           collapsed={collapsed.includes(pool.id) && !filtering}
           onToggle={()=>toggleCollapsed(pool.id)}
@@ -888,8 +917,17 @@ function App() {
       ))}
 
       {editDevice && (
-        <DeviceModal device={editDevice} pools={state.pools}
+        <DeviceModal device={editDevice} pools={state.pools} settings={s}
           onClose={()=>setEditDevice(null)} reload={load} />
+      )}
+      {mapPool && (
+        <PoolMapModal pool={mapPool} flash={flash}
+          onClose={()=>setMapPool(null)}
+          onEditDevice={(id)=>{
+            const d = state.pools.flatMap(p=>p.devices).find(x=>x.id===id);
+            if (d) { setMapPool(null); setEditDevice(d); }
+          }}
+          onAddDevice={(ip)=>{ setMapPool(null); setEditDevice({ip, pool_id: mapPool.id}); }} />
       )}
       {editPool && (
         <PoolModal pool={editPool} settings={s}
@@ -927,7 +965,21 @@ const POOL_STYLE_DEFAULTS = {
   name_color: "", tint: 12, show_dot: true, show_subnets: true, show_notes: true, show_count: true,
 };
 
-function PoolHeader({pool, settings, count, collapsed, onToggle, actions}) {
+function UsageChip({usage, color, onClick}) {
+  if (!usage) return null;
+  const cls = "usage" + (usage.pct >= 90 ? " full" : usage.pct >= 75 ? " hot" : "");
+  const title = `${usage.used} of ${usage.size} addresses in use, ${usage.free} free` +
+    (usage.recent ? `, ${usage.recent} seen recently` : "") + (onClick ? " — open the subnet map" : "");
+  const inner = <>
+    <span className="bar"><i style={{width: Math.min(100, usage.pct) + "%", background: color || "var(--accent)"}}></i></span>
+    {usage.used}/{usage.size}
+  </>;
+  return onClick
+    ? <button type="button" className={cls} title={title} onClick={onClick}>{inner}</button>
+    : <span className={cls} title={title}>{inner}</span>;
+}
+
+function PoolHeader({pool, settings, count, collapsed, onToggle, actions, onMap}) {
   const st = {...POOL_STYLE_DEFAULTS, ...(pool.style || {})};
   const fontCssVal = st.font ? fontCss(settings || {}, "head", st.font) : null;
   const nameStyle = {
@@ -950,6 +1002,7 @@ function PoolHeader({pool, settings, count, collapsed, onToggle, actions}) {
       {st.show_subnets && pool.subnets && <span className="pool-meta sub">[{pool.subnets}]</span>}
       {st.show_notes && pool.notes && <span className="pool-meta pool-note">— {pool.notes}</span>}
       <span className="spacer"></span>
+      {settings && settings.pool_usage && <UsageChip usage={pool.usage} color={pool.color} onClick={onMap} />}
       {st.show_count && <span className="pool-meta">{count}</span>}
       {actions}
     </div>
@@ -957,7 +1010,7 @@ function PoolHeader({pool, settings, count, collapsed, onToggle, actions}) {
 }
 
 function Pool({pool, dragId, setDragId, overPool, setOverPool, onDrop,
-               onEditDevice, onEditPool, reload, flash, settings, collapsed, onToggle, isMobile}) {
+               onEditDevice, onEditPool, onMap, reload, flash, settings, collapsed, onToggle, isMobile}) {
   const faint = hexToRgba(pool.color, 0.07);
   const isOver = overPool === pool.id;
 
@@ -975,7 +1028,7 @@ function Pool({pool, dragId, setDragId, overPool, setOverPool, onDrop,
       onDragLeave={e=>{ if (!e.currentTarget.contains(e.relatedTarget)) setOverPool(null); }}
       onDrop={()=>onDrop(pool.id)}>
       <PoolHeader pool={pool} settings={settings} count={pool.devices.length}
-        collapsed={collapsed} onToggle={onToggle}
+        collapsed={collapsed} onToggle={onToggle} onMap={pool.usage ? ()=>onMap(pool) : undefined}
         actions={
           <div className="pool-actions" style={{display:"flex",gap:"6px",marginLeft:"8px"}}>
             <button onClick={()=>onEditPool(pool)}>edit</button>
@@ -1028,7 +1081,10 @@ function Device({d, poolColor, setDragId, onEdit, reload, isMobile}) {
         {d.name || d.hostname || "(unnamed)"}
         {d.name && d.hostname && <span className="host">{d.hostname}</span>}
       </span>
-      <span className="mac">{d.mac || ""}</span>
+      <span className="mac">{d.mac || ""}{d.vendor &&
+        <span className={"vendor" + (d.vendor === "Private MAC" ? " private" : "")}
+          title={d.vendor === "Private MAC" ? "Randomized MAC: the device hides its real one, so the maker is unknown" : "Maker, from the MAC address"}>
+          {d.vendor}</span>}</span>
       <span className="badges">
         {d.is_reserved ? <span className="tag res">RES</span> : null}
         {d.source === "manual" ? <span className="tag manual">MANUAL</span> : null}
@@ -1048,7 +1104,7 @@ function Device({d, poolColor, setDragId, onEdit, reload, isMobile}) {
   );
 }
 
-function DeviceModal({device, pools, onClose, reload}) {
+function DeviceModal({device, pools, settings, onClose, reload}) {
   const [f, setF] = useState({
     name: device.name||"", hostname: device.hostname||"", ip: device.ip||"",
     mac: device.mac||"", notes: device.notes||"", pool_id: device.pool_id,
@@ -1071,7 +1127,16 @@ function DeviceModal({device, pools, onClose, reload}) {
     await api(`/api/devices/${device.id}`, {method:"DELETE"});
     onClose(); reload();
   };
-  const set = (k,v)=>setF({...f,[k]:v});
+  const set = (k,v)=>setF(prev=>({...prev,[k]:v}));
+  const selPool = pools.find(p=>p.id===f.pool_id);
+  const canSuggest = !!(settings && settings.pool_usage && selPool && selPool.usage);
+  const suggest = async () => {
+    setErr(null);
+    const r = await api(`/api/pools/${f.pool_id}/free?count=1`);
+    if (r.error) { setErr(r.error); return; }
+    if (!r.free || !r.free.length) { setErr(`No free address left in ${selPool.name}`); return; }
+    set("ip", r.free[0]);
+  };
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal" onClick={e=>e.stopPropagation()}>
@@ -1080,9 +1145,17 @@ function DeviceModal({device, pools, onClose, reload}) {
         <div className="field"><label>Name</label>
           <input value={f.name} onChange={e=>set("name",e.target.value)} /></div>
         <div className="field"><label>IP</label>
-          <input value={f.ip} onChange={e=>set("ip",e.target.value)} /></div>
+          <div className="inline">
+            <input value={f.ip} onChange={e=>set("ip",e.target.value)} />
+            {canSuggest && <button type="button" onClick={suggest}
+              title={`Fill in the next free address in ${selPool.name}`}>Next free</button>}
+          </div></div>
         <div className="field"><label>MAC</label>
-          <input value={f.mac} onChange={e=>set("mac",e.target.value)} /></div>
+          <input value={f.mac} onChange={e=>set("mac",e.target.value)} />
+          {device.vendor && f.mac === device.mac && <div className="hint">
+            {device.vendor === "Private MAC"
+              ? "Private (randomized) MAC — the device hides its real one, so the maker is unknown."
+              : <>Maker: <b>{device.vendor}</b></>}</div>}</div>
         <div className="field"><label>Hostname</label>
           <input value={f.hostname} onChange={e=>set("hostname",e.target.value)} /></div>
         <div className="field"><label>Pool</label>
@@ -1113,7 +1186,7 @@ function DeviceModal({device, pools, onClose, reload}) {
 function PoolModal({pool, settings, onClose, reload, flash}) {
   const [f, setF] = useState({
     name: pool.name||"", color: pool.color||"#8b5cf6",
-    subnets: pool.subnets||"", notes: pool.notes||"",
+    subnets: pool.subnets||"", notes: pool.notes||"", skip_ips: pool.skip_ips||"",
     claim_matching: true,
     hide_empty: !!pool.hide_empty,
     style: {...POOL_STYLE_DEFAULTS, ...(pool.style || {})},
@@ -1152,6 +1225,11 @@ function PoolModal({pool, settings, onClose, reload, flash}) {
           <input type="checkbox" checked={f.claim_matching}
             onChange={e=>set("claim_matching",e.target.checked)} />
           Move devices whose IP falls in these subnets into this pool now (locked devices stay put)</label></div>
+        {settings && settings.pool_usage && <div className="field"><label>Keep free — never suggested as a free IP (gateway, DHCP range…)</label>
+          <input value={f.skip_ips} onChange={e=>set("skip_ips",e.target.value)}
+            placeholder="10.0.20.1, 10.0.20.100-199" />
+          <div className="hint">Single addresses or ranges. Leave empty to keep just the first address of
+            each subnet free (usually the gateway).</div></div>}
         <div className="field"><label>Notes</label>
           <input value={f.notes} onChange={e=>set("notes",e.target.value)}
             placeholder="POE cameras on VLAN 20" /></div>
@@ -1222,6 +1300,136 @@ function PoolModal({pool, settings, onClose, reload, flash}) {
   );
 }
 
+function PoolMapModal({pool, onClose, onEditDevice, onAddDevice, flash}) {
+  const [block, setBlock] = useState("");
+  const [m, setM] = useState(null);
+  const [sel, setSel] = useState(null);
+  useEffect(() => {
+    let live = true;
+    api(`/api/pools/${pool.id}/map` + (block ? `?block=${encodeURIComponent(block)}` : ""))
+      .then(r => { if (live) { setM(r); setSel(null); } });
+    return () => { live = false; };
+  }, [pool.id, block]);
+  const color = pool.color || "#8b5cf6";
+  const copy = (ip) => {
+    try { navigator.clipboard.writeText(ip); flash(`Copied ${ip}`); } catch(e) { flash(ip); }
+  };
+  const cellStyle = (c) => c.state === "used" ? {background: color}
+    : c.state === "recent" ? {background: hexToRgba(color, 0.3)} : undefined;
+  const last = (ip) => ip.split(".").pop();
+  const u = m && m.usage;
+  const cell = sel && m && m.cells.find(c => c.ip === sel);
+  const what = {used: "in use", recent: "free, but seen recently — it may come back",
+                skip: "kept free", edge: "network / broadcast address", free: "free"};
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal wide" onClick={e=>e.stopPropagation()}>
+        <CloseX onClick={onClose} />
+        <h3>{pool.name} — subnet map</h3>
+        {!m ? <div className="hint">Loading…</div> : m.error ? <div className="test-result err">{m.error}</div> : <>
+          <div className="map-info" style={{fontSize:"0.78em", color:"var(--muted)"}}>
+            <UsageChip usage={u} color={color} />
+            <span>{u.free} free · {u.used} in use{u.recent ? ` · ${u.recent} seen recently` : ""}{u.skipped ? ` · ${u.skipped} kept free` : ""}</span>
+            {m.blocks.length > 1 && (
+              <select className="mini-select" value={m.block} onChange={e=>setBlock(e.target.value)}>
+                {m.blocks.map(b=><option key={b} value={b}>{b}</option>)}
+              </select>)}
+          </div>
+          <div className="free-list">
+            <span style={{color:"var(--muted)"}}>Next free:</span>
+            {m.free.length === 0 ? <span>none left</span> : m.free.map(ip => (
+              <button key={ip} type="button" onClick={()=>copy(ip)} title="Copy">{ip}</button>))}
+            {m.free.length > 0 && <button type="button" className="primary" onClick={()=>onAddDevice(m.free[0])}>+ Add device at {m.free[0]}</button>}
+          </div>
+          <div className="ipmap">
+            {m.cells.map(c => (
+              <button key={c.ip} type="button"
+                className={"ipcell " + c.state + (c.reserved && c.state === "used" ? " res" : "") + (c.dup ? " dup" : "") + (sel === c.ip ? " sel" : "")}
+                style={cellStyle(c)} disabled={c.state === "edge"}
+                title={`${c.ip}${c.name ? " — " + c.name : ""} (${what[c.state]})`}
+                onClick={()=>setSel(c.ip)}>{last(c.ip)}</button>
+            ))}
+          </div>
+          <div className="map-info">
+            {!cell ? <span style={{color:"var(--muted)"}}>Tap an address for details.</span> : <>
+              <b>{cell.ip}</b>
+              <span style={{color:"var(--muted)"}}>{what[cell.state]}{cell.dup ? " — DUPLICATE" : ""}{cell.reserved && cell.state === "used" ? " (reserved)" : ""}</span>
+              {cell.name && <span>{cell.old ? "last used by " : ""}{cell.name}</span>}
+              {cell.device_id && <button type="button" onClick={()=>onEditDevice(cell.device_id)}>edit device</button>}
+              {(cell.state === "free" || cell.state === "skip") &&
+                <button type="button" onClick={()=>onAddDevice(cell.ip)}>+ add device here</button>}
+              <button type="button" onClick={()=>copy(cell.ip)}>copy</button>
+            </>}
+          </div>
+          <div className="map-legend">
+            <span><i style={{background: color, borderColor: "transparent"}}></i>in use</span>
+            <span><i style={{background: hexToRgba(color, 0.3)}}></i>seen recently</span>
+            <span><i></i>free</span>
+            <span><i className="ipcell skip" style={{aspectRatio:"auto"}}></i>kept free</span>
+            <span><i style={{boxShadow:"inset 0 0 0 2px var(--accent-2)"}}></i>reserved</span>
+            <span><i style={{boxShadow:"inset 0 0 0 2px var(--danger)"}}></i>duplicate</span>
+          </div>
+          {m.assumed_gateway && <div className="hint">The first address of each subnet is kept free as the
+            likely gateway. Set your own list (gateway, DHCP range) under the pool's <b>edit</b>.</div>}
+        </>}
+        <div className="modal-actions"><span></span><button onClick={onClose}>Close</button></div>
+      </div>
+    </div>
+  );
+}
+
+function AlertsTab({f, set, settings, cleared, setCleared}) {
+  const a = f.alerts;
+  const setA = (k, v) => set("alerts", {...a, [k]: v});
+  const setEv = (k, v) => set("alerts", {...a, events: {...a.events, [k]: v}});
+  const tokenSaved = settings.alerts_token_set && !cleared;
+  const events = [
+    ["new_device", "A new device comes online (one the app has never seen)"],
+    ["duplicate_ip", "Two devices start using the same IP"],
+    ["watched_offline", "A locked or reserved device goes offline"],
+    ["pool_full", "A pool gets nearly full"],
+    ["sync_failed", "Auto-sync can't reach the controller (and when it's back)"],
+  ];
+  return <>
+    <div className="field check"><label>
+      <input type="checkbox" checked={!!a.enabled} onChange={e=>setA("enabled", e.target.checked)} />
+      Send alerts</label></div>
+    <div className="help-box">
+      Checked after every sync, so alerts are only as quick as your auto-sync interval.
+      Each thing is sent once: a duplicate or an offline device isn't repeated on every sync.
+      When you switch alerts on, whatever is already true is skipped.
+    </div>
+    <div className="field"><label>Send with</label>
+      <Segmented value={a.method} onChange={v=>setA("method", v)}
+        options={[["ntfy","ntfy"],["webhook","Webhook"]]} /></div>
+    <div className="field"><label>{a.method === "ntfy" ? "ntfy topic URL" : "Webhook URL"}</label>
+      <input value={a.url} onChange={e=>setA("url", e.target.value)}
+        placeholder={a.method === "ntfy" ? "https://ntfy.sh/my-network-alerts" : "https://ha.example.com/api/webhook/skulk"} />
+      <div className="hint">{a.method === "ntfy"
+        ? "The ntfy app (or your own ntfy server) with a topic name. Anyone who knows a public ntfy.sh topic can read it, so pick a hard-to-guess name or use a token."
+        : "Gets a JSON POST with event, title, message and items. Works with Home Assistant webhook triggers, n8n, and Slack or Discord incoming webhooks."}</div></div>
+    <div className="field"><label>
+      Token (optional, sent as Authorization: Bearer){" "}
+      {tokenSaved ? <span style={{color:"var(--ok)"}}>✓ saved — leave blank to keep
+          <button className="link" type="button" onClick={()=>setCleared(true)}>clear</button></span>
+        : cleared ? <span style={{color:"var(--danger)"}}>will be cleared on save</span> : null}</label>
+      <input type="password" value={f.alerts_token} onChange={e=>set("alerts_token", e.target.value)}
+        placeholder={tokenSaved ? "•••••••• (stored)" : "ntfy access token, or a webhook secret"} /></div>
+    <div className="section-label">Alert me when</div>
+    {events.map(([k, l]) => (
+      <div className="field check" key={k}><label>
+        <input type="checkbox" checked={!!a.events[k]} onChange={e=>setEv(k, e.target.checked)}
+          disabled={k === "pool_full" && !f.pool_usage} />
+        {l}{k === "pool_full" && !f.pool_usage ? " — needs pool usage (Sync & pools)" : ""}</label></div>
+    ))}
+    <div className="field"><label>Offline for at least (minutes) before a locked or reserved device alerts</label>
+      <input type="number" min="0" value={a.offline_minutes} onChange={e=>setA("offline_minutes", e.target.value)} />
+      <div className="hint">Phones drop off Wi-Fi when they sleep, so a short wait avoids false alarms.</div></div>
+    <div className="field"><label>A pool counts as nearly full at (% of addresses in use)</label>
+      <input type="number" min="1" max="100" value={a.pool_full_pct} onChange={e=>setA("pool_full_pct", e.target.value)} /></div>
+  </>;
+}
+
 function PlatformField({field, value, secretSet, cleared, onChange, onClear}) {
   if (field.kind === "checkbox") {
     return (
@@ -1270,10 +1478,15 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
     font_head: settings.font_head || "",
     font_body: settings.font_body || "",
     update_check: settings.update_check ?? true,
+    pool_usage: settings.pool_usage ?? true,
+    mac_vendors: settings.mac_vendors ?? true,
+    alerts: settings.alerts || {enabled:false, method:"ntfy", url:"", events:{}, offline_minutes:15, pool_full_pct:90},
+    alerts_token: "",
     logo_style: settings.logo_style || null,
     icon_style: settings.icon_style || null,
   });
   const [cleared, setCleared] = useState([]);
+  const [alertTokenCleared, setAlertTokenCleared] = useState(false);
   const [test, setTest] = useState(null);
   const [sorting, setSorting] = useState(false);
   const set = (k,v)=>setF(prev=>({...prev,[k]:v}));
@@ -1285,7 +1498,7 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
 
   const save = async () => {
     const r = await api("/api/settings", {method:"PUT",
-      body: JSON.stringify({...f, clear_secrets: cleared})});
+      body: JSON.stringify({...f, clear_secrets: cleared, alerts_token_clear: alertTokenCleared})});
     if (r && r.error) { flash(r.error); return; }
     flash("Settings saved");
     await reload();
@@ -1296,6 +1509,12 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
     const r = await api("/api/platform/test", {method:"POST", body: JSON.stringify(f)});
     setTest(r.ok ? {ok:true, msg:`Connected (${r.mode}) — ${r.count} clients, ${r.online} online`}
                  : {ok:false, msg:r.error});
+  };
+  const testAlert = async () => {
+    setTest({msg:"Sending…"});
+    const r = await api("/api/alerts/test", {method:"POST",
+      body: JSON.stringify({alerts: f.alerts, alerts_token: f.alerts_token, alerts_token_clear: alertTokenCleared})});
+    setTest(r.ok ? {ok:true, msg:"Test alert sent — check your phone or webhook"} : {ok:false, msg:r.error});
   };
   const sortNow = async () => {
     setSorting(true);
@@ -1332,7 +1551,7 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
       </select></div>
   );
 
-  const tabs = [["platform","Platform"],["sync","Sync & pools"],["look","Appearance"],["security","Security"],["maint","Maintenance"]];
+  const tabs = [["platform","Platform"],["sync","Sync & pools"],["look","Appearance"],["alerts","Alerts"],["security","Security"],["maint","Maintenance"]];
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal wide" onClick={e=>e.stopPropagation()}>
@@ -1340,7 +1559,7 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
         <h3>Settings</h3>
         <div className="tabs">
           {tabs.map(([id,l])=>(
-            <button key={id} className={tab===id?"on":""} onClick={()=>setTab(id)}>{l}</button>
+            <button key={id} className={tab===id?"on":""} onClick={()=>{ setTab(id); setTest(null); }}>{l}</button>
           ))}
         </div>
 
@@ -1393,6 +1612,10 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
               (most specific subnet wins). Devices with no matching pool, locked devices and stale
               offline devices stay where they are.</div>
           </div>
+          <div className="field check"><label>
+            <input type="checkbox" checked={!!f.pool_usage} onChange={e=>set("pool_usage",e.target.checked)} />
+            Show pool usage: a fill bar on each pool with an IPv4 subnet, a subnet map of used and free
+            addresses, and a "Next free" button when adding a device.</label></div>
           <div className="field"><label>Forget offline clients not seen for N days (0 = never)</label>
             <input type="number" min="0" value={f.prune_days}
               onChange={e=>set("prune_days",e.target.value)} />
@@ -1405,6 +1628,10 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
           <div className="field"><label>App name (top-left wordmark, browser tab, login page)</label>
             <input value={f.app_name} maxLength="60" onChange={e=>set("app_name",e.target.value)}
               placeholder="SKULK" /></div>
+          <div className="field check"><label>
+            <input type="checkbox" checked={!!f.mac_vendors} onChange={e=>set("mac_vendors",e.target.checked)} />
+            Show the device maker (Apple, Espressif, Ubiquiti…) next to the MAC. Looked up in a list built into
+            the app; nothing is sent anywhere.</label></div>
           {fontSelect("logo", "Logo font")}
           {f.logo_style && <LogoStyleEditor value={f.logo_style} onChange={v=>set("logo_style", v)} />}
           {f.icon_style && <IconEditor value={f.icon_style} onChange={v=>set("icon_style", v)}
@@ -1419,6 +1646,10 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
             {files.length === 0 && <><br/>No font files installed yet.</>}
           </div>
         </>}
+
+        {tab === "alerts" && <AlertsTab f={f} set={set} settings={settings}
+          cleared={alertTokenCleared} setCleared={setAlertTokenCleared} />}
+        {tab === "alerts" && test && <div className={"test-result "+(test.ok?"ok":"err")}>{test.msg}</div>}
 
         {tab === "security" && <SecurityTab flash={flash} reload={reload} />}
 
@@ -1450,7 +1681,9 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
           ? <div className="modal-actions"><span></span><button onClick={onClose}>Close</button></div>
           : <div className="modal-actions">
               {tab === "platform" && f.platform !== "none"
-                ? <button onClick={doTest}>Test connection</button> : <span></span>}
+                ? <button onClick={doTest}>Test connection</button>
+                : tab === "alerts" ? <button onClick={testAlert} disabled={!f.alerts.url}>Send test</button>
+                : <span></span>}
               <div className="right">
                 <button onClick={onClose}>Cancel</button>
                 <button className="primary" onClick={save}>Save</button>

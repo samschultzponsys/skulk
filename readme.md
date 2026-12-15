@@ -6,8 +6,9 @@ A lightweight, self-hosted IP Address Management tool. Your controller or router
 (UniFi, TP-Link Omada, Alta Labs, OpenWrt, MikroTik, OPNsense, Pi-hole, AdGuard Home,
 Technitium) stays the DHCP source of truth. This is the planning and visualization
 layer on top of it: color-coded pools, automatic sorting by subnet, drag-and-drop
-device assignment, duplicate-IP detection, a two-way GitHub Issues panel, and CSV
-export so you're never locked to one DHCP server.
+device assignment, duplicate-IP detection, a subnet map with a free-IP finder,
+device makers from MAC addresses, alerts through ntfy or webhooks, a two-way GitHub
+Issues panel, and CSV export so you're never locked to one DHCP server.
 
 Stack: Flask + SQLite + React (via CDN, no build step). Single container.
 
@@ -46,9 +47,12 @@ container, copy a backup over `data/ipam.db`, and run the older image tag.
 - `api.github.com` for the Issues panel, if it's on: every 10 minutes by default,
   when the panel opens, and when you post something. Hard-disable it with
   `IPAM_ISSUES=false`;
-- your OIDC provider, if you use SSO sign-in.
+- your OIDC provider, if you use SSO sign-in;
+- your ntfy server or webhook URL, if alerts are on. Alerts carry device names, IPs,
+  MACs and makers.
 
-There is no telemetry and no analytics. The browser loads React and Babel from
+Device makers are looked up in a list built into the image, so MACs never leave
+the box for that. There is no telemetry and no analytics. The browser loads React and Babel from
 unpkg. Credentials are stored server-side and never sent to the browser: secret
 fields always load blank.
 
@@ -71,10 +75,13 @@ leaves your box. Keep `data/` off any shared or synced location.
 ├── .gitignore              # excludes data/, *.db
 └── app/
     ├── app.py              # Flask app: API, sync, pools, fonts, version + update check
+    ├── addresses.py        # pool usage, subnet map, free-IP finder
+    ├── alerts.py           # ntfy / webhook alerts after each sync
     ├── auth.py             # sign-in: LAN/WAN zones, local, OIDC, tokens
     ├── branding.py         # logo style, icon rendering + uploads
     ├── issues.py           # GitHub Issues: two-way sync, outbox, Issues panel API
     ├── platforms.py        # one class per sync platform
+    ├── vendors.py          # device maker from the MAC (built-in IEEE list)
     ├── requirements.txt
     └── static/             # index.html, login.html, brand.js, favicon.svg
         └── fonts/          # ← upload font files here (baked into the image)
@@ -165,6 +172,10 @@ Each pool's **edit** dialog has a live preview of its header, plus:
 
 - **Color**: 40 presets across bright, deep and pastel shades, a color wheel, or
   type any hex value.
+- **Keep free** (shown while pool usage is on): addresses the free-IP finder never
+  suggests, such as the gateway and the DHCP range. Single addresses or ranges:
+  `10.0.20.1, 10.0.20.100-199`. Left empty, the first address of each subnet is
+  kept free as the likely gateway.
 
 - **Hide this pool while it has no devices.** A hidden pool shows again as soon as
   anything is in it. That includes Unallocated, which reappears the moment a device
@@ -187,7 +198,7 @@ The layout adapts on screens up to 640px wide:
 
 - **Toolbar:** Sync, + Pool and ⚙ stay visible. Issues, CSV export, theme, text size
   and sign out are in the **⋯** menu.
-- **Device rows** stack as IP with badges and lock, then name, then MAC.
+- **Device rows** stack as IP with badges and lock, then name, then MAC and maker.
 - **Tap a device** to open it. Touch screens can't drag and drop, so change the
   **Pool** field to move a device. **Delete** is in the same dialog.
 - **Dialogs** open as sheets from the bottom, and each has an **×** in the corner.
@@ -213,6 +224,80 @@ you switched off can all "have" an address that something else holds today.
   out entirely. It never removes locked, reserved or manual devices, or devices with
   notes. A pruned device comes back if it reconnects.
 - MACs are stored in one format (`aa:bb:cc:dd:ee:ff`), whatever the controller sends.
+
+## Pool usage, subnet map & free IPs
+
+Settings → Sync & pools → **Show pool usage** (*on* by default). Turn it off to hide
+all of this.
+
+- Each pool with an IPv4 subnet (a `/16` or smaller) shows a **fill bar** in its
+  header, e.g. *42/254*: addresses in use out of the usable ones. It turns orange at
+  75% and red at 90%.
+- **Click the bar** for the **subnet map**: one square per address, a `/24` at a
+  time (bigger subnets get a picker).
+  - **in use**: online, reserved, locked or added by hand
+  - **seen recently**: an offline device had it within the grace period, so it may
+    come back. It's never suggested as free.
+  - **kept free**: on the pool's *Keep free* list
+  - **free**: anything else, including addresses last used longer ago than the
+    grace period
+  - reserved addresses get an orange outline, duplicates a red one
+
+  Tap an address to see who has it, edit that device, copy the address, or add a
+  device on it.
+- **Next free IP**: the map lists the next five free addresses. When adding or
+  editing a device, **Next free** fills in the first free address of the device's
+  pool.
+
+The app only knows about devices it has seen. A static IP set by hand on a device
+that never talks to your controller won't show as in use, so add those as manual
+devices.
+
+## Device makers
+
+Settings → Appearance → **Show the device maker** (*on* by default). Each device
+shows its maker next to the MAC: *Apple*, *Espressif*, *Ubiquiti*, *Raspberry Pi
+Foundation*… It's read from the MAC's first half using the official IEEE list built
+into the image (through the `netaddr` package), so nothing is looked up online.
+
+Phones and laptops often use a **private (randomized) MAC** per network. Those show
+as *Private MAC*: the real maker is hidden on purpose. The maker is also in the
+device dialog, in alerts and in the CSV export (`vendor` column).
+
+## Alerts
+
+Settings → **Alerts** (*off* by default). Alerts are checked after every sync, so
+they're as quick as your auto-sync interval.
+
+**Alert me when:**
+- **A new device comes online**: one the app has never seen. Old history that the
+  controller remembers doesn't count, and neither does the very first sync.
+- **Two devices start using the same IP**: the same live claims as the duplicate
+  banner.
+- **A locked or reserved device goes offline** and stays offline for a while (15
+  minutes by default, so phones dozing off Wi-Fi don't trigger it).
+- **A pool gets nearly full**: over a percentage you pick (90% by default). Needs
+  pool usage on. *Off* by default.
+- **Auto-sync can't reach the controller**, and again when it recovers.
+
+Each thing is sent **once**: a duplicate or an offline device isn't repeated on every
+sync, and fires again only after it has cleared. When you switch alerts on, whatever
+is already true is skipped, so you aren't flooded.
+
+**Send with:**
+- **ntfy**: the topic URL, e.g. `https://ntfy.sh/my-network-alerts`, or your own
+  ntfy server. Subscribe to the topic in the ntfy app. Anyone who knows a public
+  ntfy.sh topic can read it, so pick a hard-to-guess name or use an access token.
+- **Webhook**: a JSON `POST` with `event`, `title`, `message` and `items` (one line
+  per device). It also sends `text` and `content`, so **Slack** and **Discord**
+  incoming webhooks show it as is. For **Home Assistant**, make an automation with a
+  *Webhook* trigger and use `{{ trigger.json.title }}` and
+  `{{ trigger.json.message }}` in a notify action.
+
+The optional **token** is sent as `Authorization: Bearer <token>` to that URL only.
+Like other secrets it's write-only: it never comes back to the browser. **Send
+test** checks the setup with what's in the form. If a send fails during a sync, the
+reason is in the container log; the sync itself carries on.
 
 ## Auto-sync
 

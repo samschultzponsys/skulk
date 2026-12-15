@@ -36,9 +36,12 @@ import requests
 import urllib3
 from flask import Flask, g, jsonify, request, Response, send_from_directory, redirect
 
+import addresses
+import alerts
 import auth
 import branding
 import issues
+import vendors
 
 from platforms import (
     PlatformError, UniFiError, PLATFORMS, all_fields, make_platform, normalize_mac,
@@ -203,6 +206,10 @@ SETTING_DEFAULTS = {
     "logo_style": json.dumps(branding.LOGO_DEFAULT),
     "icon_style": json.dumps(branding.ICON_DEFAULT),
     "icon_version": "1",
+    "pool_usage": "1",             # usage bars, subnet map and the free-IP finder
+    "mac_vendors": "1",            # show the device maker from the MAC address
+    "alerts_config": json.dumps(alerts.DEFAULT),   # off until switched on
+    "alerts_token": "",            # write-only
 }
 
 
@@ -313,6 +320,9 @@ def init_db():
             db.execute("ALTER TABLE pools ADD COLUMN hide_empty INTEGER NOT NULL DEFAULT 0")
         if "style" not in pcols:
             db.execute("ALTER TABLE pools ADD COLUMN style TEXT NOT NULL DEFAULT '{}'")
+        # 2.0: addresses the free-IP finder must never suggest (gateway, DHCP range)
+        if "skip_ips" not in pcols:
+            db.execute("ALTER TABLE pools ADD COLUMN skip_ips TEXT NOT NULL DEFAULT ''")
         # 1.2: WAL lets the web server (now multi-threaded) read while a sync writes
         db.execute("PRAGMA journal_mode=WAL")
         # 1.7: local copy of the repo's GitHub issues + the outbox of unsent
@@ -824,9 +834,50 @@ def _active_claim(d):
     return bool(d["is_online"] or d["is_reserved"] or d["locked"] or d["source"] == "manual")
 
 
+def device_label(d):
+    return d["name"] or d["hostname"] or d["mac"] or d["ip"] or "?"
+
+
+def device_vendor(db, d, on=None):
+    if on is None:
+        on = setting_bool(db, "mac_vendors", True)
+    return vendors.lookup(d["mac"]) if on and d["mac"] else ""
+
+
+def address_states(db, devices):
+    cutoff = now_ts() - setting_int(db, "grace_days", 7) * 86400
+    return addresses.address_states(devices, _active_claim, cutoff)
+
+
+def pool_usage(db, pools, devices, states=None):
+    """{pool_id: usage} for pools with IPv4 subnets of a /16 or smaller."""
+    states = address_states(db, devices) if states is None else states
+    out = {}
+    for p in pools:
+        nets = addresses.pool_nets(p["subnets"])
+        if nets:
+            u = addresses.usage(nets, states, addresses.skip_ranges(nets, p["skip_ips"]))
+            if u:
+                out[p["id"]] = u
+    return out
+
+
+def duplicate_claims(devices):
+    """{ip: [rows]} for IPs actively claimed by more than one device."""
+    claims = {}
+    for d in devices:
+        ip = (d["ip"] or "").strip()
+        if ip and _active_claim(d):
+            claims.setdefault(ip, []).append(d)
+    return {ip: rows for ip, rows in claims.items() if len(rows) > 1}
+
+
 def serialize_state(db):
     pools = db.execute("SELECT * FROM pools").fetchall()
     devices = db.execute("SELECT * FROM devices").fetchall()
+    show_vendor = setting_bool(db, "mac_vendors", True)
+    show_usage = setting_bool(db, "pool_usage", True)
+    usage = pool_usage(db, pools, devices) if show_usage else {}
 
     # Duplicate-IP detection. Only live claims count: controllers remember
     # every client they've ever seen with its *last* IP, so an old phone MAC and
@@ -869,6 +920,7 @@ def serialize_state(db):
             "stale_ip": st,
             "notes": d["notes"],
             "last_seen": d["last_seen"],
+            "vendor": device_vendor(db, d, show_vendor),
         })
 
     # order: default pool first, then by first subnet CIDR, then name
@@ -890,6 +942,8 @@ def serialize_state(db):
             "is_default": bool(p["is_default"]),
             "hide_empty": bool(p["hide_empty"]),
             "style": load_pool_style(p["style"]),
+            "skip_ips": p["skip_ips"],
+            "usage": usage.get(p["id"]),
             "devices": dev_by_pool.get(p["id"], []),
         })
 
@@ -946,6 +1000,10 @@ def serialize_state(db):
         "font_css": font_css,
         "font_defaults": font_defaults,
         "update_check": setting_bool(db, "update_check", True),
+        "pool_usage": show_usage,
+        "mac_vendors": show_vendor,
+        "alerts": alerts.load(get_setting(db, "alerts_config")),
+        "alerts_token_set": bool(get_setting(db, "alerts_token", "")),
         "update_check_allowed": UPDATE_CHECK_ALLOWED,
         "auth": auth.request_status(),
         "auth_enabled": auth.request_status()["required"],
@@ -1106,13 +1164,16 @@ def create_pool():
     if err:
         return jsonify({"error": err}), 400
     notes = (data.get("notes") or "").strip()
+    skip, _, err = addresses.parse_skip(data.get("skip_ips"))
+    if err:
+        return jsonify({"error": err}), 400
     row = db.execute("SELECT MAX(sort_order) AS m FROM pools").fetchone()
     nxt = (row["m"] or 0) + 1
     cur = db.execute(
-        "INSERT INTO pools (name,color,subnets,notes,sort_order,is_default,hide_empty,style) "
-        "VALUES (?,?,?,?,?,0,?,?)",
+        "INSERT INTO pools (name,color,subnets,notes,sort_order,is_default,hide_empty,style,skip_ips) "
+        "VALUES (?,?,?,?,?,0,?,?,?)",
         (name, color, subnets, notes, nxt, 1 if data.get("hide_empty") else 0,
-         json.dumps(clean_pool_style(data.get("style")))),
+         json.dumps(clean_pool_style(data.get("style"))), skip),
     )
     moved = sort_devices(db, only_pool=cur.lastrowid) if data.get("claim_matching") else 0
     db.commit()
@@ -1134,6 +1195,12 @@ def update_pool(pid):
                     return jsonify({"error": err}), 400
             fields.append(f"{key}=?")
             values.append(val)
+    if "skip_ips" in data:
+        skip, _, err = addresses.parse_skip(data["skip_ips"])
+        if err:
+            return jsonify({"error": err}), 400
+        fields.append("skip_ips=?")
+        values.append(skip)
     if "hide_empty" in data:
         fields.append("hide_empty=?")
         values.append(1 if data["hide_empty"] else 0)
@@ -1154,6 +1221,62 @@ def auto_sort_pools():
     moved = sort_devices(db)
     db.commit()
     return jsonify({"ok": True, "moved": moved})
+
+
+def _pool_addresses(db, pid):
+    """(pool, nets, states, skips) or an error response."""
+    if not setting_bool(db, "pool_usage", True):
+        return None, (jsonify({"error": "Pool usage is turned off in Settings"}), 400)
+    pool = db.execute("SELECT * FROM pools WHERE id=?", (pid,)).fetchone()
+    if not pool:
+        return None, (jsonify({"error": "pool not found"}), 404)
+    nets = addresses.pool_nets(pool["subnets"])
+    if not nets:
+        return None, (jsonify({"error": "This pool has no IPv4 subnet of a /16 or smaller"}), 400)
+    devices = db.execute("SELECT * FROM devices").fetchall()
+    states = address_states(db, devices)
+    return (pool, nets, states, addresses.skip_ranges(nets, pool["skip_ips"])), None
+
+
+@app.route("/api/pools/<int:pid>/free")
+def pool_free(pid):
+    """The next free addresses in a pool's subnets."""
+    db = get_db()
+    got, err = _pool_addresses(db, pid)
+    if err:
+        return err
+    pool, nets, states, skips = got
+    try:
+        count = max(1, min(50, int(request.args.get("count", 5))))
+    except ValueError:
+        count = 5
+    return jsonify({"pool": pool["name"], "free": addresses.free_ips(nets, states, skips, count)})
+
+
+@app.route("/api/pools/<int:pid>/map")
+def pool_map(pid):
+    """One /24 (or smaller) block of a pool as cells, plus usage and the next
+    free addresses."""
+    db = get_db()
+    got, err = _pool_addresses(db, pid)
+    if err:
+        return err
+    pool, nets, states, skips = got
+    blocks = addresses.blocks(nets)
+    want = request.args.get("block") or blocks[0]
+    if want not in blocks:
+        return jsonify({"error": "unknown block"}), 400
+    block = ipaddress.ip_network(want)
+    return jsonify({
+        "pool": {"id": pool["id"], "name": pool["name"], "color": pool["color"],
+                 "subnets": pool["subnets"], "skip_ips": pool["skip_ips"]},
+        "usage": addresses.usage(nets, states, skips),
+        "blocks": blocks,
+        "block": want,
+        "cells": addresses.block_map(block, nets, states, skips, device_label),
+        "free": addresses.free_ips(nets, states, skips, 5),
+        "assumed_gateway": not (pool["skip_ips"] or "").strip(),
+    })
 
 
 @app.route("/api/pools/<int:pid>", methods=["DELETE"])
@@ -1295,7 +1418,8 @@ def restore_excluded(mac):
 
 _PLAIN_SETTINGS = ("grace_days", "prune_days", "theme", "font_size", "app_name",
                    "font_logo", "font_head", "font_body")
-_BOOL_SETTINGS = ("auto_pool_new", "auto_pool_every_sync", "lock_reserved", "update_check")
+_BOOL_SETTINGS = ("auto_pool_new", "auto_pool_every_sync", "lock_reserved", "update_check",
+                  "pool_usage", "mac_vendors")
 
 
 def lock_reserved_devices(db):
@@ -1327,6 +1451,16 @@ def update_settings():
             set_setting(db, key, "1" if data[key] else "0")
     if data.get("lock_reserved") and not was_lock_res:
         lock_reserved_devices(db)
+    if "alerts" in data:
+        was = alerts.load(get_setting(db, "alerts_config"))
+        new = alerts.clean(data["alerts"])
+        set_setting(db, "alerts_config", json.dumps(new))
+        if new["enabled"] and not was["enabled"]:
+            set_setting(db, "alerts_state", "")   # take a fresh baseline on the next sync
+    if data.get("alerts_token"):
+        set_setting(db, "alerts_token", str(data["alerts_token"]).strip()[:500])
+    elif data.get("alerts_token_clear"):
+        set_setting(db, "alerts_token", "")
     if "logo_style" in data:
         set_setting(db, "logo_style", json.dumps(branding.clean_logo(data["logo_style"])))
     if "icon_style" in data:
@@ -1379,6 +1513,82 @@ def update_settings():
     return jsonify({"ok": True})
 
 
+@app.route("/api/alerts/test", methods=["POST"])
+def alerts_test():
+    """Send a test message with the settings in the form (saved token if the
+    form has none)."""
+    db = get_db()
+    data = request.get_json(force=True) or {}
+    cfg = alerts.clean(data.get("alerts") or {})
+    token = str(data.get("alerts_token") or "").strip() or (
+        "" if data.get("alerts_token_clear") else get_setting(db, "alerts_token", ""))
+    name = get_setting(db, "app_name", DEFAULT_APP_NAME) or DEFAULT_APP_NAME
+    try:
+        alerts.send(cfg, token, "test", "Test alert",
+                    ["Alerts are working. You'll hear from this app when something changes."], name)
+    except (requests.RequestException, ValueError) as e:
+        return jsonify({"ok": False, "error": str(e)}), 200
+    return jsonify({"ok": True})
+
+
+def _load_alert_state(db):
+    try:
+        st = json.loads(get_setting(db, "alerts_state", "") or "null")
+        return st if isinstance(st, dict) else None
+    except ValueError:
+        return None
+
+
+def run_alerts(db, new_macs):
+    """After a sync: work out what changed and send it (in the background).
+    Call before the sync's commit so the alert state is saved with it."""
+    cfg = alerts.load(get_setting(db, "alerts_config"))
+    if not cfg["enabled"] or not cfg["url"]:
+        return 0
+    devices = db.execute("SELECT * FROM devices").fetchall()
+    show_vendor = setting_bool(db, "mac_vendors", True)
+
+    def line(d):
+        bits = [device_label(d), d["ip"] or "no IP"]
+        v = device_vendor(db, d, show_vendor)
+        if v:
+            bits.append(v)
+        if d["mac"]:
+            bits.append(d["mac"])
+        return " · ".join(bits)
+
+    by_mac = {d["mac"]: d for d in devices if d["mac"]}
+    snap = {"new": [line(by_mac[m]) for m in new_macs if m in by_mac],
+            "dups": {ip: f"{ip}: " + ", ".join(device_label(d) for d in rows)
+                     for ip, rows in duplicate_claims(devices).items()},
+            "watched": {d["mac"]: (line(d), d["last_seen"], bool(d["is_online"]))
+                        for d in devices
+                        if d["mac"] and d["source"] != "manual" and (d["locked"] or d["is_reserved"])},
+            "pools": {}}
+    if setting_bool(db, "pool_usage", True):
+        pools = db.execute("SELECT * FROM pools").fetchall()
+        names = {p["id"]: p["name"] for p in pools}
+        for pid, u in pool_usage(db, pools, devices).items():
+            snap["pools"][pid] = (f"{names[pid]}: {u['pct']}% used ({u['used']} of {u['size']})", u["pct"])
+    msgs, state = alerts.evaluate(_load_alert_state(db), cfg, snap, now_ts())
+    set_setting(db, "alerts_state", json.dumps(state))
+    alerts.send_background(cfg, get_setting(db, "alerts_token", ""), msgs,
+                           get_setting(db, "app_name", DEFAULT_APP_NAME) or DEFAULT_APP_NAME)
+    return len(msgs)
+
+
+def alert_sync_result(db, ok, error=""):
+    """Auto-sync outcome: alert once when it starts failing and when it recovers."""
+    cfg = alerts.load(get_setting(db, "alerts_config"))
+    if not cfg["enabled"] or not cfg["url"]:
+        return
+    msgs, state = alerts.sync_result(_load_alert_state(db), cfg, ok, error)
+    set_setting(db, "alerts_state", json.dumps(state))
+    db.commit()
+    alerts.send_background(cfg, get_setting(db, "alerts_token", ""), msgs,
+                           get_setting(db, "app_name", DEFAULT_APP_NAME) or DEFAULT_APP_NAME)
+
+
 @app.route("/api/platform/test", methods=["POST"])
 def platform_test():
     db = get_db()
@@ -1424,6 +1634,7 @@ def perform_sync(db):
     lock_res = setting_bool(db, "lock_reserved", True)
 
     seen = {}          # mac -> is_reserved per the controller right now
+    new_online = []    # for the "new device" alert
     added = updated = skipped = ignored = pooled = locked_n = 0
 
     for raw_mac, info in clients.items():
@@ -1496,6 +1707,8 @@ def perform_sync(db):
             )
             added += 1
             locked_n += 1 if auto_lock else 0
+            if online:
+                new_online.append(mac)
 
     # Aging pass over every synced (non-manual) device:
     #  - locked                      -> left completely alone
@@ -1528,12 +1741,19 @@ def perform_sync(db):
     offline = db.execute(
         "SELECT COUNT(*) FROM devices WHERE source != 'manual' AND is_online=0").fetchone()[0]
 
+    first_sync = setting_int(db, "last_sync", 0) == 0
     set_setting(db, "last_sync", str(ts))
+    try:   # alerts must never break a sync
+        alerts_sent = run_alerts(db, [] if first_sync else new_online)
+    except Exception as e:
+        alerts_sent = 0
+        print(f"[alerts] error: {e}", flush=True)
     db.commit()
     return {
         "ok": True, "added": added, "updated": updated, "greyed": offline,
         "moved": moved, "skipped": skipped, "ignored": ignored, "pruned": pruned,
         "pooled": pooled + sorted_n, "locked": locked_n, "mode": plat.label,
+        "alerts": alerts_sent,
     }
 
 
@@ -1569,7 +1789,8 @@ def export_csv():
     buf = io.StringIO()
     w = csv.writer(buf)
     w.writerow(["ip", "mac", "name", "hostname", "pool", "pool_subnets",
-                "reserved", "locked", "online", "source", "notes", "last_seen"])
+                "reserved", "locked", "online", "source", "notes", "last_seen", "vendor"])
+    show_vendor = setting_bool(db, "mac_vendors", True)
     for r in rows:
         last = ""
         if r["last_seen"]:
@@ -1580,6 +1801,7 @@ def export_csv():
             "yes" if r["locked"] else "no",
             "yes" if r["is_online"] else "no",
             r["source"], r["notes"], last,
+            vendors.lookup(r["mac"]) if show_vendor and r["mac"] else "",
         ])
     out = buf.getvalue()
     fname = f"ipam-export-{datetime.now().strftime('%Y%m%d')}.csv"
@@ -1611,11 +1833,13 @@ def _auto_sync_loop():
                 try:
                     res = perform_sync(db)
                     print(f"[auto-sync] {res}", flush=True)
+                    alert_sync_result(db, True)
                 except PlatformError as e:
                     # stamp the attempt so an unreachable controller isn't hammered every 30s
                     set_setting(db, "last_sync_attempt", str(now_ts()))
                     db.commit()
                     print(f"[auto-sync] skipped: {e}", flush=True)
+                    alert_sync_result(db, False, e)
         except Exception as e:  # never let the loop die
             print(f"[auto-sync] error: {e}", flush=True)
 

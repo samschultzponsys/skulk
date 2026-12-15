@@ -4,6 +4,34 @@ Versions are always `MAJOR.MINOR` with a single-digit minor: `1.0`, `1.1` … `1
 The newest `## x.y` heading below is the version the app reports and the tag the
 GitHub Action publishes the image under — bump it here and nowhere else.
 
+## 2.0 — 2026-12-15
+
+### Added
+- **Alerts** (Settings → Alerts, *off* by default). Get a push through
+  [ntfy](https://ntfy.sh) or a webhook (Home Assistant, n8n, Slack, Discord, …) when:
+  - a new device comes online
+  - two devices start using the same IP
+  - a locked or reserved device has been offline for a while (15 minutes by default)
+  - a pool gets nearly full (*off* by default; 90% by default)
+  - auto-sync can't reach the controller, and when it's back
+
+  Each thing is sent once, not on every sync, and switching alerts on skips whatever
+  was already true. A **Send test** button checks the setup.
+- **Pool usage** (Settings → Sync & pools, *on* by default). Pools with an IPv4
+  subnet show a fill bar, e.g. *42/254*. Click it for the **subnet map**: every
+  address in a grid, colored by in use, seen recently, free or kept free, with
+  reserved and duplicate addresses outlined. Tap an address to edit its device, or
+  add a device on a free one.
+  - **Next free IP**: the map lists the next free addresses, and the device dialog
+    has a **Next free** button that fills one in.
+  - **Keep free** (pool **edit**): addresses or ranges that are never suggested, such
+    as the gateway and the DHCP range. Without a list, the first address of each
+    subnet is kept free as the likely gateway.
+- **Device makers** (Settings → Appearance, *on* by default). Each device shows its
+  maker (Apple, Espressif, Ubiquiti, …) next to the MAC, looked up in the official
+  IEEE list built into the image. Nothing is sent anywhere. Randomized phone and
+  laptop MACs show as *Private MAC*. The CSV export has a new `vendor` column.
+
 ## 1.9 — 2026-11-18
 
 ### Changed

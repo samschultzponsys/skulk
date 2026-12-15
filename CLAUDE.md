@@ -23,6 +23,14 @@ port **20080**. Open items are in `NOTES.md`.
 - `app/branding.py`: logo and icon styles, SVG and Pillow PNG icon rendering, uploads.
 - `app/issues.py`: GitHub Issues. It keeps a local copy (`gh_issues`, `gh_comments`)
   plus an outbox (`gh_outbox`) of unsent changes, and serves the `/api/issues*` routes.
+- `app/addresses.py`: pool usage, the subnet map and the free-IP finder (IPv4,
+  /16 or smaller; works on ranges so a /16 is cheap on every `/api/state`).
+- `app/alerts.py`: ntfy/webhook alerts, evaluated at the end of `perform_sync`
+  (`run_alerts`) and after each auto-sync (`alert_sync_result`). What was already
+  alerted lives in the `alerts_state` setting; no `base` key means "take a baseline,
+  send nothing". Sends run in a thread so a slow URL never holds up a sync.
+- `app/vendors.py`: MAC maker via `netaddr`'s bundled IEEE list (no network).
+  Locally-administered MACs are "Private MAC".
 - `app/platforms.py`: one `Platform` subclass per controller. Each `FIELDS` key
   doubles as a settings key, and secret fields are write-only.
 - `app/static/`: `index.html` (the whole UI), `login.html`, `brand.js` (shared
