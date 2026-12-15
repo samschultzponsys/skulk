@@ -34,13 +34,16 @@ from urllib.parse import quote
 
 import requests
 import urllib3
-from flask import Flask, g, jsonify, request, Response, send_from_directory, redirect
+from flask import (Flask, g, has_request_context, jsonify, request, Response,
+                   send_from_directory, redirect)
 
 import addresses
 import alerts
 import auth
 import branding
+import history
 import issues
+import prowl
 import vendors
 
 from platforms import (
@@ -210,6 +213,10 @@ SETTING_DEFAULTS = {
     "mac_vendors": "1",            # show the device maker from the MAC address
     "alerts_config": json.dumps(alerts.DEFAULT),   # off until switched on
     "alerts_token": "",            # write-only
+    "device_history": "1",         # timeline per device + activity feed
+    "history_days": "90",          # prune history older than this (0 = keep)
+    "prowl_config": json.dumps(prowl.DEFAULT),     # off until switched on
+    "prowl_status": "{}",
 }
 
 
@@ -328,6 +335,9 @@ def init_db():
         # 1.7: local copy of the repo's GitHub issues + the outbox of unsent
         # changes (after the WAL switch, which can't happen inside a transaction)
         issues.init_db(db)
+        # 2.1: device history + Prowl mode finds
+        history.init_db(db)
+        prowl.init_db(db)
 
         # 1.1: auto-sync became value + unit; derive them from the old minutes
         have = {r[0] for r in db.execute("SELECT key FROM settings").fetchall()}
@@ -485,12 +495,15 @@ def is_stale(d, grace_cutoff):
             and d["source"] != "manual" and (d["last_seen"] or 0) < grace_cutoff)
 
 
-def sort_devices(db, only_pool=None):
+def sort_devices(db, only_pool=None, who=None):
     """Move every unlocked, non-stale device into the pool its IP matches.
     Devices with no matching pool stay where they are. Returns the count moved."""
     nets = pool_networks(db)
     if not nets:
         return 0
+    names = pool_names(db)
+    on = history.enabled(db)
+    who = who or actor()
     cutoff = now_ts() - setting_int(db, "grace_days", 7) * 86400
     moved = 0
     for d in db.execute("SELECT * FROM devices WHERE locked=0").fetchall():
@@ -502,6 +515,8 @@ def sort_devices(db, only_pool=None):
         if only_pool is not None and target != only_pool:
             continue
         db.execute("UPDATE devices SET pool_id=? WHERE id=?", (target, d["id"]))
+        history.record(db, d, "pool", f"{names.get(d['pool_id'], '?')} → {names.get(target, '?')} "
+                       "(matches its subnet)", who, on)
         moved += 1
     return moved
 
@@ -834,6 +849,55 @@ def _active_claim(d):
     return bool(d["is_online"] or d["is_reserved"] or d["locked"] or d["source"] == "manual")
 
 
+def actor():
+    """Who made a change: the signed-in user, "web" without sign-in, or "sync"
+    from the background thread."""
+    if not has_request_context():
+        return "sync"
+    try:
+        st = auth.request_status()
+    except Exception:
+        return "web"
+    return st.get("user") or (st.get("authed_via") or "web")
+
+
+def pool_names(db):
+    return {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM pools").fetchall()}
+
+
+def prowl_on(db):
+    return prowl.load(get_setting(db, "prowl_config"))["enabled"]
+
+
+def prowl_rows(db):
+    return db.execute("SELECT * FROM prowl_hosts").fetchall() if prowl_on(db) else []
+
+
+def prowl_unknown(db, devices, pools):
+    """Prowl finds within the grace period that no known device explains:
+    no active claim on the IP and no device with that MAC."""
+    if not prowl_on(db):
+        return []
+    cutoff = now_ts() - setting_int(db, "grace_days", 7) * 86400
+    claimed = {(d["ip"] or "").strip() for d in devices if _active_claim(d)}
+    macs = {d["mac"] for d in devices if d["mac"]}
+    nets = [(n, p) for p in pools for n in addresses.pool_nets(p["subnets"])]
+    show_vendor = setting_bool(db, "mac_vendors", True)
+    out = []
+    for h in db.execute("SELECT * FROM prowl_hosts WHERE ignored=0 AND last_seen>=? ",
+                        (cutoff,)).fetchall():
+        if h["ip"] in claimed or (h["mac"] and h["mac"] in macs):
+            continue
+        addr = ipaddress.ip_address(h["ip"])
+        pool = next((p for n, p in sorted(nets, key=lambda x: -x[0].prefixlen) if addr in n), None)
+        out.append({"ip": h["ip"], "mac": h["mac"], "port": h["port"],
+                    "vendor": vendors.lookup(h["mac"]) if show_vendor and h["mac"] else "",
+                    "first_seen": h["first_seen"], "last_seen": h["last_seen"],
+                    "pool_id": pool["id"] if pool else None,
+                    "pool": pool["name"] if pool else ""})
+    return sorted(out, key=lambda x: ip_sort_key(x["ip"]))
+
+
 def device_label(d):
     return d["name"] or d["hostname"] or d["mac"] or d["ip"] or "?"
 
@@ -846,7 +910,7 @@ def device_vendor(db, d, on=None):
 
 def address_states(db, devices):
     cutoff = now_ts() - setting_int(db, "grace_days", 7) * 86400
-    return addresses.address_states(devices, _active_claim, cutoff)
+    return addresses.address_states(devices, _active_claim, cutoff, prowl_rows(db))
 
 
 def pool_usage(db, pools, devices, states=None):
@@ -1004,6 +1068,10 @@ def serialize_state(db):
         "mac_vendors": show_vendor,
         "alerts": alerts.load(get_setting(db, "alerts_config")),
         "alerts_token_set": bool(get_setting(db, "alerts_token", "")),
+        "device_history": setting_bool(db, "device_history", True),
+        "history_days": setting_int(db, "history_days", 90),
+        "prowl": prowl.load(get_setting(db, "prowl_config")),
+        "prowl_status": dict(_prowl_status(db), running=prowl.busy()),
         "update_check_allowed": UPDATE_CHECK_ALLOWED,
         "auth": auth.request_status(),
         "auth_enabled": auth.request_status()["required"],
@@ -1020,6 +1088,7 @@ def serialize_state(db):
         "duplicates": dup_summary,
         "stale_count": stale_count,
         "excluded": excluded,
+        "prowl_unknown": prowl_unknown(db, devices, pools),
     }
 
 
@@ -1346,6 +1415,8 @@ def create_device():
         )
     except sqlite3.IntegrityError:
         return jsonify({"error": f"A device with MAC {mac} already exists"}), 400
+    row = db.execute("SELECT * FROM devices WHERE id=?", (cur.lastrowid,)).fetchone()
+    history.record(db, row, "added", f"{ip or 'no IP'} in {pool_names(db).get(pool_id, '?')}", actor())
     db.commit()
     return jsonify({"id": cur.lastrowid})
 
@@ -1370,13 +1441,45 @@ def update_device(did):
                 val = val.strip()
             values.append(val)
     if fields:
+        old = db.execute("SELECT * FROM devices WHERE id=?", (did,)).fetchone()
         values.append(did)
         try:
             db.execute(f"UPDATE devices SET {','.join(fields)} WHERE id=?", values)
         except sqlite3.IntegrityError:
             return jsonify({"error": "Another device already has that MAC"}), 400
+        new = db.execute("SELECT * FROM devices WHERE id=?", (did,)).fetchone()
+        if old and new:
+            record_edit(db, old, new)
         db.commit()
     return jsonify({"ok": True})
+
+
+def record_edit(db, old, new):
+    """History for a change made in the UI: one event per kind of change."""
+    if not history.enabled(db):
+        return
+    who = actor()
+    ev = lambda kind, detail="": history.record(db, new, kind, detail, who, True)
+    if (old["name"] or "") != (new["name"] or ""):
+        ev("renamed", f"{old['name'] or '(no name)'} → {new['name'] or '(no name)'}")
+    if (old["ip"] or "") != (new["ip"] or ""):
+        ev("ip", f"{old['ip'] or 'no IP'} → {new['ip'] or 'no IP'}")
+    if old["pool_id"] != new["pool_id"]:
+        names = pool_names(db)
+        ev("pool", f"{names.get(old['pool_id'], '?')} → {names.get(new['pool_id'], '?')}")
+    if bool(old["locked"]) != bool(new["locked"]):
+        ev("locked" if new["locked"] else "unlocked")
+    if bool(old["is_reserved"]) != bool(new["is_reserved"]):
+        ev("reserved" if new["is_reserved"] else "unreserved")
+    bits = []
+    if (old["mac"] or "") != (new["mac"] or ""):
+        bits.append(f"MAC {old['mac'] or 'none'} → {new['mac'] or 'none'}")
+    if (old["hostname"] or "") != (new["hostname"] or ""):
+        bits.append(f"hostname {old['hostname'] or 'none'} → {new['hostname'] or 'none'}")
+    if (old["notes"] or "") != (new["notes"] or ""):
+        bits.append("notes")
+    if bits:
+        ev("edited", ", ".join(bits))
 
 
 @app.route("/api/devices/<int:did>", methods=["DELETE"])
@@ -1390,7 +1493,105 @@ def delete_device(did):
             "INSERT OR REPLACE INTO excluded (mac, name, ip, excluded_at) VALUES (?,?,?,?)",
             (row["mac"], row["name"] or "", row["ip"] or "", now_ts()),
         )
+    full = db.execute("SELECT * FROM devices WHERE id=?", (did,)).fetchone()
+    if full:
+        history.record(db, full, "deleted", full["ip"] or "", actor())
     db.execute("DELETE FROM devices WHERE id=?", (did,))
+    db.commit()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/devices/<int:did>/history")
+def device_history(did):
+    db = get_db()
+    if not history.enabled(db):
+        return jsonify({"error": "Device history is turned off in Settings"}), 400
+    d = db.execute("SELECT id, mac FROM devices WHERE id=?", (did,)).fetchone()
+    if not d:
+        return jsonify({"error": "device not found"}), 404
+    return jsonify({"events": history.for_device(db, d["id"], d["mac"])})
+
+
+@app.route("/api/activity")
+def activity():
+    """Recent changes across all devices, newest first. ?before=<id> pages,
+    ?quiet=1 leaves out online / offline changes."""
+    db = get_db()
+    if not history.enabled(db):
+        return jsonify({"error": "Device history is turned off in Settings"}), 400
+    before = request.args.get("before")
+    events = history.recent(db, 100, before if (before or "").isdigit() else None,
+                            request.args.get("quiet") == "1")
+    ids = {r[0] for r in db.execute("SELECT id FROM devices").fetchall()}
+    for e in events:   # link only to devices that still exist
+        if e["device_id"] not in ids:
+            e["device_id"] = None
+    return jsonify({"events": events})
+
+
+def _prowl_status(db):
+    try:
+        st = json.loads(get_setting(db, "prowl_status", "{}") or "{}")
+        return st if isinstance(st, dict) else {}
+    except ValueError:
+        return {}
+
+
+def start_prowl():
+    """Sweep in a background thread with its own connection. False if one is
+    already running."""
+    if prowl.busy():
+        return False
+
+    def run():
+        try:
+            with closing(sqlite3.connect(DB_PATH, timeout=15)) as db:
+                db.row_factory = sqlite3.Row
+
+                def status(s):
+                    cur = _prowl_status(db)
+                    cur.update(s)
+                    set_setting(db, "prowl_status", json.dumps(cur))
+                    db.commit()
+                try:
+                    cfg = prowl.load(get_setting(db, "prowl_config"))
+                    subs = [r["subnets"] for r in db.execute("SELECT subnets FROM pools").fetchall()]
+                    res = prowl.run(db, subs, cfg, status)
+                    if res is not None:
+                        print(f"[prowl] {res}", flush=True)
+                        run_alerts(db, [])   # unknown devices, if that alert is on
+                        db.commit()
+                except Exception as e:
+                    status({"running": False, "error": str(e)[:200], "last_run": now_ts()})
+                    print(f"[prowl] error: {e}", flush=True)
+        except Exception as e:
+            print(f"[prowl] error: {e}", flush=True)
+
+    threading.Thread(target=run, daemon=True).start()
+    return True
+
+
+@app.route("/api/prowl/run", methods=["POST"])
+def prowl_run():
+    db = get_db()
+    if not prowl_on(db):
+        return jsonify({"error": "Prowl mode is off. Switch it on in Settings → Prowl first."}), 400
+    subs = [r["subnets"] for r in db.execute("SELECT subnets FROM pools").fetchall()]
+    ips, skipped = prowl.targets(subs)
+    if not ips:
+        return jsonify({"error": "No pool has an IPv4 subnet of a /22 or smaller to scan"
+                        + (f" (too big: {', '.join(skipped)})" if skipped else "")}), 400
+    if not start_prowl():
+        return jsonify({"error": "A sweep is already running"}), 409
+    return jsonify({"ok": True, "targets": len(ips)})
+
+
+@app.route("/api/prowl/ignore", methods=["POST"])
+def prowl_ignore():
+    db = get_db()
+    data = request.get_json(force=True) or {}
+    ip = str(data.get("ip") or "").strip()
+    db.execute("UPDATE prowl_hosts SET ignored=? WHERE ip=?", (1 if data.get("ignored", True) else 0, ip))
     db.commit()
     return jsonify({"ok": True})
 
@@ -1407,6 +1608,10 @@ def list_excluded():
 @app.route("/api/excluded/<mac>", methods=["DELETE"])
 def restore_excluded(mac):
     db = get_db()
+    row = db.execute("SELECT * FROM excluded WHERE mac=?", (normalize_mac(mac),)).fetchone()
+    if row:
+        history.record(db, {"mac": row["mac"], "name": row["name"], "hostname": "",
+                            "ip": row["ip"]}, "restored", "comes back on the next sync", actor())
     db.execute("DELETE FROM excluded WHERE mac=?", (normalize_mac(mac),))
     db.commit()
     return jsonify({"ok": True})
@@ -1417,9 +1622,9 @@ def restore_excluded(mac):
 # ----------------------------------------------------------------------------
 
 _PLAIN_SETTINGS = ("grace_days", "prune_days", "theme", "font_size", "app_name",
-                   "font_logo", "font_head", "font_body")
+                   "font_logo", "font_head", "font_body", "history_days")
 _BOOL_SETTINGS = ("auto_pool_new", "auto_pool_every_sync", "lock_reserved", "update_check",
-                  "pool_usage", "mac_vendors")
+                  "pool_usage", "mac_vendors", "device_history")
 
 
 def lock_reserved_devices(db):
@@ -1437,7 +1642,7 @@ def update_settings():
     for key in _PLAIN_SETTINGS:
         if key in data:
             val = data[key]
-            if key in ("grace_days", "prune_days", "font_size"):
+            if key in ("grace_days", "prune_days", "font_size", "history_days"):
                 try:
                     val = max(0, int(float(val or 0)))
                 except (TypeError, ValueError):
@@ -1457,6 +1662,8 @@ def update_settings():
         set_setting(db, "alerts_config", json.dumps(new))
         if new["enabled"] and not was["enabled"]:
             set_setting(db, "alerts_state", "")   # take a fresh baseline on the next sync
+    if "prowl" in data:
+        set_setting(db, "prowl_config", json.dumps(prowl.clean(data["prowl"])))
     if data.get("alerts_token"):
         set_setting(db, "alerts_token", str(data["alerts_token"]).strip()[:500])
     elif data.get("alerts_token_clear"):
@@ -1564,7 +1771,12 @@ def run_alerts(db, new_macs):
             "watched": {d["mac"]: (line(d), d["last_seen"], bool(d["is_online"]))
                         for d in devices
                         if d["mac"] and d["source"] != "manual" and (d["locked"] or d["is_reserved"])},
-            "pools": {}}
+            "pools": {},
+            "prowl": {}}
+    pools_all = db.execute("SELECT * FROM pools").fetchall()
+    for h in prowl_unknown(db, devices, pools_all):
+        bits = [h["ip"]] + [x for x in (h["vendor"], h["mac"], h["pool"]) if x]
+        snap["prowl"][h["ip"]] = " · ".join(bits)
     if setting_bool(db, "pool_usage", True):
         pools = db.execute("SELECT * FROM pools").fetchall()
         names = {p["id"]: p["name"] for p in pools}
@@ -1632,6 +1844,11 @@ def perform_sync(db):
     nets = pool_networks(db) if auto_new else []
     excluded = {normalize_mac(r[0]) for r in db.execute("SELECT mac FROM excluded").fetchall()}
     lock_res = setting_bool(db, "lock_reserved", True)
+    hist = history.enabled(db)
+    names = pool_names(db)
+
+    def ev(d, kind, detail="", who="sync"):
+        history.record(db, d, kind, detail, who, hist, ts)
 
     seen = {}          # mac -> is_reserved per the controller right now
     new_online = []    # for the "new device" alert
@@ -1682,13 +1899,23 @@ def perform_sync(db):
                 ),
             )
             updated += 1
+            new_ip = info["ip"] or existing["ip"]
+            if hist:
+                if existing["ip"] and new_ip != existing["ip"]:
+                    ev(existing, "ip", f"{existing['ip']} → {new_ip}")
+                if online != bool(existing["is_online"]):
+                    ev(existing, "online" if online else "offline", new_ip or "")
+                if is_res != bool(existing["is_reserved"]):
+                    ev(existing, "reserved" if is_res else "unreserved", new_ip or "")
             # Lock on the switch to reserved (so unlocking by hand sticks while
             # the reservation stays); lift our own lock when it's dropped.
             if lock_res and is_res and not existing["is_reserved"] and not existing["locked"]:
                 db.execute("UPDATE devices SET locked=1, auto_locked=1 WHERE mac=?", (mac,))
                 locked_n += 1
+                ev(existing, "locked", "it has a reservation")
             elif not is_res and existing["auto_locked"]:
                 db.execute("UPDATE devices SET locked=0, auto_locked=0 WHERE mac=?", (mac,))
+                ev(existing, "unlocked", "its reservation was removed")
         else:
             pool = dflt
             auto_lock = lock_res and reserved
@@ -1706,6 +1933,12 @@ def perform_sync(db):
                  1 if auto_lock else 0, 1 if auto_lock else 0, "", ts, last_seen),
             )
             added += 1
+            if hist:
+                row = db.execute("SELECT * FROM devices WHERE mac=?", (mac,)).fetchone()
+                ev(row, "first_seen", f"{info['ip'] or 'no IP'} in {names.get(pool, '?')}"
+                   + ("" if online else " (offline)"))
+                if auto_lock:
+                    ev(row, "locked", "it has a reservation")
             locked_n += 1 if auto_lock else 0
             if online:
                 new_online.append(mac)
@@ -1724,20 +1957,28 @@ def perform_sync(db):
         reserved = bool(d["is_reserved"]) if in_fetch else False
         if not in_fetch and (d["is_online"] or d["is_reserved"] or d["auto_locked"]):
             db.execute("UPDATE devices SET is_online=0, is_reserved=0 WHERE id=?", (d["id"],))
+            if d["is_online"]:
+                ev(d, "offline", "gone from the controller")
+            if d["is_reserved"]:
+                ev(d, "unreserved", "gone from the controller")
             if d["auto_locked"]:   # its reservation went, so does the auto lock
                 db.execute("UPDATE devices SET locked=0, auto_locked=0 WHERE id=?", (d["id"],))
+                ev(d, "unlocked", "its reservation went with it")
                 d = dict(d, locked=0)
         if d["locked"] or online or reserved:
             continue
         last = d["last_seen"] or 0
         if prune_cutoff and last < prune_cutoff and not (d["notes"] or "").strip():
             db.execute("DELETE FROM devices WHERE id=?", (d["id"],))
+            ev(d, "forgotten", f"not seen for {prune_days}+ days")
             pruned += 1
         elif last < grace_cutoff and d["pool_id"] != dflt:
             db.execute("UPDATE devices SET pool_id=? WHERE id=?", (dflt, d["id"]))
+            ev(d, "pool", f"{names.get(d['pool_id'], '?')} → {names.get(dflt, 'Unallocated')} "
+               f"(offline more than {setting_int(db, 'grace_days', 7)} days)", "grace period")
             moved += 1
 
-    sorted_n = sort_devices(db) if setting_bool(db, "auto_pool_every_sync", False) else 0
+    sorted_n = sort_devices(db, who="auto-sort") if setting_bool(db, "auto_pool_every_sync", False) else 0
     offline = db.execute(
         "SELECT COUNT(*) FROM devices WHERE source != 'manual' AND is_online=0").fetchone()[0]
 
@@ -1811,6 +2052,24 @@ def export_csv():
     )
 
 
+_last_prune = [0]
+
+
+def _housekeeping(db):
+    """Scheduled Prowl sweeps and hourly history pruning."""
+    cfg = prowl.load(get_setting(db, "prowl_config"))
+    if cfg["enabled"] and cfg["interval_minutes"] > 0 and not prowl.busy():
+        st = _prowl_status(db)
+        last = max(st.get("last_run") or 0, st.get("started") or 0)
+        if now_ts() - last >= cfg["interval_minutes"] * 60:
+            start_prowl()
+    if now_ts() - _last_prune[0] >= 3600:
+        _last_prune[0] = now_ts()
+        n = history.prune(db, setting_int(db, "history_days", 90))
+        if n:
+            db.commit()
+
+
 def _auto_sync_loop():
     """Background timer: every 30s, check the auto-sync interval and run a sync
     if enough time has elapsed since the last one; refresh the update check
@@ -1824,6 +2083,7 @@ def _auto_sync_loop():
                 if update_check_enabled(db) and now_ts() - _update["checked_at"] >= UPDATE_TTL:
                     run_update_check(db)
                 issues.maybe_sync(db)
+                _housekeeping(db)
                 interval = setting_int(db, "auto_sync_minutes", 0)
                 if interval <= 0 or get_setting(db, "platform", "unifi") == "none":
                     continue

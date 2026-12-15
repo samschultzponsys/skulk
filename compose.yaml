@@ -44,4 +44,8 @@ services:
       - ./data:/data
     ports:
       - "20080:20080"
+    # Prowl mode (Settings -> Prowl) also reads MACs when the container shares
+    # the host's network. To use it, uncomment the next line and remove the
+    # "ports:" section above (the app still listens on 20080).
+    # network_mode: host
     restart: unless-stopped

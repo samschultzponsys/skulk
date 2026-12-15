@@ -202,6 +202,23 @@
   .map-info { min-height: 2.6em; font-size: 0.8em; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
   .free-list { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 0.8em; }
   .free-list button { font-family: var(--mono, monospace); }
+  .ipcell.prowl { border: 1px dashed var(--accent-2); color: var(--accent-2); }
+  /* history + activity + prowl finds */
+  .hist { list-style: none; margin: 0; padding: 0; font-size: 0.78em; max-height: 46vh; overflow-y: auto; }
+  .hist li { display: grid; grid-template-columns: 6.5em minmax(0, 1fr); gap: 2px 10px; padding: 7px 2px;
+             border-bottom: 1px solid var(--border); }
+  .hist .when { color: var(--muted); white-space: nowrap; }
+  .hist .what b { font-weight: 700; }
+  .hist .detail { color: var(--muted); overflow-wrap: anywhere; }
+  .hist .who { color: var(--muted); font-size: 0.9em; }
+  .hist .dev-link { background: none; border: none; padding: 0; color: var(--accent); cursor: pointer; font: inherit; }
+  .hist-empty { color: var(--muted); font-size: 0.8em; padding: 8px 2px; }
+  .prowl-banner { border: 1px dashed var(--accent-2); border-radius: 10px; padding: 10px 14px;
+                  margin-bottom: 14px; font-size: 0.8em; }
+  .prowl-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 7px 0;
+               border-top: 1px solid var(--border); }
+  .prowl-row .pip { font-weight: 700; min-width: 8em; }
+  .prowl-row .pmeta { color: var(--muted); flex: 1; min-width: 10em; }
   .tag {
     font-size: 0.68em; padding: 2px 7px; border-radius: 5px;
     border: 1px solid var(--border); color: var(--muted);
@@ -617,6 +634,8 @@ function App() {
   const [editDevice, setEditDevice] = useState(null);
   const [editPool, setEditPool] = useState(null);
   const [mapPool, setMapPool] = useState(null);
+  const [showActivity, setShowActivity] = useState(false);
+  const [prowlOpen, setProwlOpen] = useState(false);
   const [showSettings, setShowSettings] = useState(false);   // false or a tab id
   const [toast, setToast] = useState(null);
   const [newItem, setNewItem] = useState("");
@@ -699,6 +718,13 @@ function App() {
     }
   }, []);
   useEffect(() => { load(); }, [load]);
+  // while a Prowl sweep runs, refresh more often so its result shows promptly
+  const prowlRunning = !!(state.settings.prowl_status && state.settings.prowl_status.running);
+  useEffect(() => {
+    if (!prowlRunning) return;
+    const t = setInterval(() => { load(); }, 3000);
+    return () => clearInterval(t);
+  }, [prowlRunning, load]);
   useEffect(() => {
     const t = setInterval(() => { load(); }, 30000); // reflect auto-sync changes
     return () => clearInterval(t);
@@ -824,6 +850,7 @@ function App() {
               {menuOpen && (
                 <div className="menu-pop" onClick={e=>e.stopPropagation()}>
                   <div className="menu-note">{state.total} devices{canSync ? ` · ${platformLabel}` : ""}</div>
+                  {s.device_history && <button onClick={()=>{ setMenuOpen(false); setShowActivity(true); }}>◷ Activity</button>}
                   {iss.enabled && <button onClick={openIssues}>◎ Issues{iss.open ? ` (${iss.open} open)` : ""}{issNew && <span className="new-dot"></span>}</button>}
                   <button onClick={()=>{ setMenuOpen(false); window.location="/api/export.csv"; }}>⤓ Export CSV</button>
                   <button onClick={()=>setTheme(theme==="dark"?"light":"dark")}>
@@ -843,6 +870,7 @@ function App() {
           {canSync && <button onClick={sync} className="primary">⟳ Sync {platformLabel}</button>}
           <button onClick={()=>window.location="/api/export.csv"}>⤓ CSV</button>
           <button onClick={()=>setEditPool({color:"#8b5cf6"})}>+ Pool</button>
+          {s.device_history && <button onClick={()=>setShowActivity(true)} title="Recent changes across all devices">◷ Activity</button>}
           {iss.enabled && (
             <button onClick={openIssues} title={`GitHub issues${iss.pending ? ` — ${iss.pending} change(s) waiting to send` : ""}`}>
               ◎ Issues{iss.open ? <span className="count-badge">{iss.open}</span> : null}
@@ -877,6 +905,25 @@ function App() {
           ⚠ <b>Duplicate IP{state.duplicates.length>1?"s":""} in use:</b>{" "}
           {state.duplicates.map((x,i)=>(
             <span key={x.ip}>{i>0 && "  •  "}<b>{x.ip}</b> — {x.devices.join(", ")}</span>
+          ))}
+        </div>
+      )}
+
+      {(state.prowl_unknown || []).length > 0 && (
+        <div className="prowl-banner">
+          🔍 <b>Prowl found {state.prowl_unknown.length} address{state.prowl_unknown.length>1?"es":""} in use</b> that
+          your controller doesn't know about.{" "}
+          <button className="link" onClick={()=>setProwlOpen(!prowlOpen)}>{prowlOpen ? "hide" : "show"}</button>
+          {prowlOpen && state.prowl_unknown.map(h => (
+            <div className="prowl-row" key={h.ip}>
+              <span className="pip">{h.ip}</span>
+              <span className="pmeta">
+                {[h.vendor, h.mac, h.pool, h.port ? `port ${h.port} open` : "", `seen ${ago(h.last_seen)}`].filter(Boolean).join(" · ")}
+              </span>
+              <button onClick={()=>setEditDevice({ip: h.ip, mac: h.mac, vendor: h.vendor, pool_id: h.pool_id || undefined})}>+ add device</button>
+              <button onClick={async ()=>{ await api("/api/prowl/ignore", {method:"POST", body: JSON.stringify({ip: h.ip})}); load(); }}
+                title="Hide it here. The address still counts as in use.">ignore</button>
+            </div>
           ))}
         </div>
       )}
@@ -927,7 +974,14 @@ function App() {
             const d = state.pools.flatMap(p=>p.devices).find(x=>x.id===id);
             if (d) { setMapPool(null); setEditDevice(d); }
           }}
-          onAddDevice={(ip)=>{ setMapPool(null); setEditDevice({ip, pool_id: mapPool.id}); }} />
+          onAddDevice={(ip, mac)=>{ setMapPool(null); setEditDevice({ip, mac: mac || "", pool_id: mapPool.id}); }} />
+      )}
+      {showActivity && (
+        <ActivityModal onClose={()=>setShowActivity(false)}
+          onOpenDevice={(id)=>{
+            const d = state.pools.flatMap(p=>p.devices).find(x=>x.id===id);
+            if (d) { setShowActivity(false); setEditDevice(d); }
+          }} />
       )}
       {editPool && (
         <PoolModal pool={editPool} settings={s}
@@ -1107,7 +1161,8 @@ function Device({d, poolColor, setDragId, onEdit, reload, isMobile}) {
 function DeviceModal({device, pools, settings, onClose, reload}) {
   const [f, setF] = useState({
     name: device.name||"", hostname: device.hostname||"", ip: device.ip||"",
-    mac: device.mac||"", notes: device.notes||"", pool_id: device.pool_id,
+    mac: device.mac||"", notes: device.notes||"",
+    pool_id: device.pool_id || (pools.find(p=>p.is_default) || pools[0] || {}).id,
     is_reserved: !!device.is_reserved, locked: !!device.locked,
   });
   const [err, setErr] = useState(null);
@@ -1170,6 +1225,7 @@ function DeviceModal({device, pools, settings, onClose, reload}) {
           Lock in place (never auto-sorted, never moved to Unallocated, even if offline &gt; grace period)</label></div>
         <div className="field"><label>Notes</label>
           <textarea rows="2" value={f.notes} onChange={e=>set("notes",e.target.value)} /></div>
+        {!isNew && settings && settings.device_history && <DeviceHistory id={device.id} />}
         {err && <div className="test-result err">{err}</div>}
         <div className="modal-actions">
           {isNew ? <span></span> : <button className="danger-left" onClick={del}>Delete</button>}
@@ -1177,6 +1233,74 @@ function DeviceModal({device, pools, settings, onClose, reload}) {
             <button onClick={onClose}>Cancel</button>
             <button className="primary" onClick={save}>Save</button>
           </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function HistoryList({events, showDevice, onOpenDevice}) {
+  if (!events) return <div className="hist-empty">Loading…</div>;
+  if (events.error) return <div className="test-result err">{events.error}</div>;
+  if (!events.length) return <div className="hist-empty">Nothing recorded yet.</div>;
+  return (
+    <ul className="hist">
+      {events.map(e => (
+        <li key={e.id}>
+          <span className="when" title={new Date(e.ts * 1000).toLocaleString()}>{ago(e.ts)}</span>
+          <span className="what">
+            {showDevice && <>{e.device_id && onOpenDevice
+              ? <button className="dev-link" onClick={()=>onOpenDevice(e.device_id)}>{e.label}</button>
+              : <span>{e.label}</span>}{" "}</>}
+            <b>{e.what}</b>
+            {e.detail && <span className="detail"> — {e.detail}</span>}
+            {e.actor && <span className="who"> · {e.actor}</span>}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function DeviceHistory({id}) {
+  const [open, setOpen] = useState(false);
+  const [events, setEvents] = useState(null);
+  useEffect(() => {
+    if (!open) return;
+    api(`/api/devices/${id}/history`).then(r => setEvents(r.error ? {error: r.error} : r.events));
+  }, [open, id]);
+  return <>
+    <div className="section-label">
+      <button className="link" style={{padding:0}} onClick={()=>setOpen(!open)}>{open ? "▾" : "▸"} History</button>
+    </div>
+    {open && <HistoryList events={events} />}
+  </>;
+}
+
+function ActivityModal({onClose, onOpenDevice}) {
+  const [quiet, setQuiet] = useState(true);
+  const [events, setEvents] = useState(null);
+  const [more, setMore] = useState(false);
+  const fetchPage = async (before) => {
+    const r = await api(`/api/activity?quiet=${quiet ? 1 : 0}` + (before ? `&before=${before}` : ""));
+    if (r.error) { setEvents({error: r.error}); return; }
+    setEvents(prev => before && Array.isArray(prev) ? [...prev, ...r.events] : r.events);
+    setMore(r.events.length >= 100);
+  };
+  useEffect(() => { setEvents(null); fetchPage(null); }, [quiet]);
+  return (
+    <div className="overlay" onClick={onClose}>
+      <div className="modal wide" onClick={e=>e.stopPropagation()}>
+        <CloseX onClick={onClose} />
+        <h3>Activity</h3>
+        <div className="field check"><label>
+          <input type="checkbox" checked={quiet} onChange={e=>setQuiet(e.target.checked)} />
+          Hide online / offline changes</label></div>
+        <HistoryList events={events} showDevice onOpenDevice={onOpenDevice} />
+        <div className="modal-actions">
+          {more && Array.isArray(events)
+            ? <button onClick={()=>fetchPage(events[events.length - 1].id)}>Load older</button> : <span></span>}
+          <button onClick={onClose}>Close</button>
         </div>
       </div>
     </div>
@@ -1319,7 +1443,8 @@ function PoolMapModal({pool, onClose, onEditDevice, onAddDevice, flash}) {
   const last = (ip) => ip.split(".").pop();
   const u = m && m.usage;
   const cell = sel && m && m.cells.find(c => c.ip === sel);
-  const what = {used: "in use", recent: "free, but seen recently — it may come back",
+  const what = {used: "in use", prowl: "in use — found by Prowl, unknown to the controller",
+                recent: "free, but seen recently — it may come back",
                 skip: "kept free", edge: "network / broadcast address", free: "free"};
   return (
     <div className="overlay" onClick={onClose}>
@@ -1329,7 +1454,7 @@ function PoolMapModal({pool, onClose, onEditDevice, onAddDevice, flash}) {
         {!m ? <div className="hint">Loading…</div> : m.error ? <div className="test-result err">{m.error}</div> : <>
           <div className="map-info" style={{fontSize:"0.78em", color:"var(--muted)"}}>
             <UsageChip usage={u} color={color} />
-            <span>{u.free} free · {u.used} in use{u.recent ? ` · ${u.recent} seen recently` : ""}{u.skipped ? ` · ${u.skipped} kept free` : ""}</span>
+            <span>{u.free} free · {u.used} in use{u.prowl ? ` (${u.prowl} found by Prowl)` : ""}{u.recent ? ` · ${u.recent} seen recently` : ""}{u.skipped ? ` · ${u.skipped} kept free` : ""}</span>
             {m.blocks.length > 1 && (
               <select className="mini-select" value={m.block} onChange={e=>setBlock(e.target.value)}>
                 {m.blocks.map(b=><option key={b} value={b}>{b}</option>)}
@@ -1355,15 +1480,17 @@ function PoolMapModal({pool, onClose, onEditDevice, onAddDevice, flash}) {
               <b>{cell.ip}</b>
               <span style={{color:"var(--muted)"}}>{what[cell.state]}{cell.dup ? " — DUPLICATE" : ""}{cell.reserved && cell.state === "used" ? " (reserved)" : ""}</span>
               {cell.name && <span>{cell.old ? "last used by " : ""}{cell.name}</span>}
+              {cell.prowl_mac && <span style={{color:"var(--muted)"}}>{cell.prowl_mac}</span>}
               {cell.device_id && <button type="button" onClick={()=>onEditDevice(cell.device_id)}>edit device</button>}
-              {(cell.state === "free" || cell.state === "skip") &&
-                <button type="button" onClick={()=>onAddDevice(cell.ip)}>+ add device here</button>}
+              {(cell.state === "free" || cell.state === "skip" || cell.state === "prowl") &&
+                <button type="button" onClick={()=>onAddDevice(cell.ip, cell.prowl_mac)}>+ add device here</button>}
               <button type="button" onClick={()=>copy(cell.ip)}>copy</button>
             </>}
           </div>
           <div className="map-legend">
             <span><i style={{background: color, borderColor: "transparent"}}></i>in use</span>
             <span><i style={{background: hexToRgba(color, 0.3)}}></i>seen recently</span>
+            {u.prowl > 0 && <span><i style={{border:"1px dashed var(--accent-2)"}}></i>found by Prowl</span>}
             <span><i></i>free</span>
             <span><i className="ipcell skip" style={{aspectRatio:"auto"}}></i>kept free</span>
             <span><i style={{boxShadow:"inset 0 0 0 2px var(--accent-2)"}}></i>reserved</span>
@@ -1389,6 +1516,7 @@ function AlertsTab({f, set, settings, cleared, setCleared}) {
     ["watched_offline", "A locked or reserved device goes offline"],
     ["pool_full", "A pool gets nearly full"],
     ["sync_failed", "Auto-sync can't reach the controller (and when it's back)"],
+    ["prowl_unknown", "Prowl finds an address in use that the controller doesn't know"],
   ];
   return <>
     <div className="field check"><label>
@@ -1419,14 +1547,66 @@ function AlertsTab({f, set, settings, cleared, setCleared}) {
     {events.map(([k, l]) => (
       <div className="field check" key={k}><label>
         <input type="checkbox" checked={!!a.events[k]} onChange={e=>setEv(k, e.target.checked)}
-          disabled={k === "pool_full" && !f.pool_usage} />
-        {l}{k === "pool_full" && !f.pool_usage ? " — needs pool usage (Sync & pools)" : ""}</label></div>
+          disabled={(k === "pool_full" && !f.pool_usage) || (k === "prowl_unknown" && !f.prowl.enabled)} />
+        {l}{k === "pool_full" && !f.pool_usage ? " — needs pool usage (Sync & pools)" : ""}
+        {k === "prowl_unknown" && !f.prowl.enabled ? " — needs Prowl mode" : ""}</label></div>
     ))}
     <div className="field"><label>Offline for at least (minutes) before a locked or reserved device alerts</label>
       <input type="number" min="0" value={a.offline_minutes} onChange={e=>setA("offline_minutes", e.target.value)} />
       <div className="hint">Phones drop off Wi-Fi when they sleep, so a short wait avoids false alarms.</div></div>
     <div className="field"><label>A pool counts as nearly full at (% of addresses in use)</label>
       <input type="number" min="1" max="100" value={a.pool_full_pct} onChange={e=>setA("pool_full_pct", e.target.value)} /></div>
+  </>;
+}
+
+function ProwlTab({f, set, settings, reload, flash}) {
+  const pr = f.prowl;
+  const setP = (k, v) => set("prowl", {...pr, [k]: v});
+  const st = settings.prowl_status || {};
+  const saved = settings.prowl || {};
+  const runNow = async () => {
+    if (!saved.enabled) { flash("Save with Prowl mode switched on first"); return; }
+    const r = await api("/api/prowl/run", {method:"POST"});
+    if (r.error) { flash(r.error); return; }
+    flash(`Prowling ${r.targets} addresses…`);
+    reload();
+  };
+  return <>
+    <div className="field check"><label>
+      <input type="checkbox" checked={!!pr.enabled} onChange={e=>setP("enabled", e.target.checked)} />
+      Prowl mode: scan the pools' subnets for addresses in use that the controller doesn't know about</label></div>
+    <div className="help-box">
+      Finds static IPs set on the device itself, things behind another router, and anything else that
+      never asks your DHCP server. It knocks on a few common ports of every address in each pool's IPv4
+      subnet (a /22 or smaller); any answer, even "refused", means something is there.
+      Finds are listed at the top of the page, show on the subnet map, and are never suggested as free.
+      <br/><br/>
+      <b>Better results with host networking.</b> Add <code>network_mode: host</code> to the service in
+      compose.yaml (and remove <code>ports:</code>). The app then also reads the MAC of everything that
+      answers, which catches firewalled phones and PCs that ignore every port.
+    </div>
+    <div className="field"><label>Scan every (minutes, 0 = only when you press Prowl now)</label>
+      <input type="number" min="0" value={pr.interval_minutes} onChange={e=>setP("interval_minutes", e.target.value)} /></div>
+    <div className="field"><label>Ports to knock on</label>
+      <input value={pr.ports} onChange={e=>setP("ports", e.target.value)} placeholder="80, 443, 22, 53, 445, 8080, 554, 62078" />
+      <div className="hint">Up to 16. 62078 is the port iPhones and iPads listen on; 554 is common on cameras.</div></div>
+    <div className="field"><label>Wait per port (ms)</label>
+      <input type="number" min="100" max="5000" value={pr.timeout_ms} onChange={e=>setP("timeout_ms", e.target.value)} /></div>
+    <div className="field">
+      <button onClick={runNow} disabled={st.running}>{st.running ? "Prowling…" : "🔍 Prowl now"}</button>
+      <div className="hint">
+        {st.running ? `Scanning ${st.targets || ""} addresses…`
+          : st.last_run ? <>Last run {ago(st.last_run)}: {st.alive} of {st.targets} addresses answered in {st.seconds}s.
+              {st.macs ? " MACs read from the ARP table." : " No MACs (the container isn't on host networking)."}</>
+          : "Not run yet."}
+        {st.error && <div style={{color:"var(--danger)"}}>Last error: {st.error}</div>}
+        {(st.suspect || []).length > 0 && <div style={{color:"var(--accent-2)"}}>
+          Ignored {st.suspect.join(", ")}: nearly every address answered, which usually means a firewall
+          or proxy answers for all of them. Only ARP-confirmed hosts count there.</div>}
+        {(st.skipped || []).length > 0 && <div>Not scanned (bigger than a /22): {st.skipped.join(", ")}</div>}
+        {st.capped && <div>Stopped at 4096 addresses.</div>}
+      </div>
+    </div>
   </>;
 }
 
@@ -1482,6 +1662,9 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
     mac_vendors: settings.mac_vendors ?? true,
     alerts: settings.alerts || {enabled:false, method:"ntfy", url:"", events:{}, offline_minutes:15, pool_full_pct:90},
     alerts_token: "",
+    device_history: settings.device_history ?? true,
+    history_days: settings.history_days ?? 90,
+    prowl: settings.prowl || {enabled:false, interval_minutes:60, ports:"", timeout_ms:600},
     logo_style: settings.logo_style || null,
     icon_style: settings.icon_style || null,
   });
@@ -1551,7 +1734,7 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
       </select></div>
   );
 
-  const tabs = [["platform","Platform"],["sync","Sync & pools"],["look","Appearance"],["alerts","Alerts"],["security","Security"],["maint","Maintenance"]];
+  const tabs = [["platform","Platform"],["sync","Sync & pools"],["look","Appearance"],["alerts","Alerts"],["prowl","Prowl"],["security","Security"],["maint","Maintenance"]];
   return (
     <div className="overlay" onClick={onClose}>
       <div className="modal wide" onClick={e=>e.stopPropagation()}>
@@ -1651,6 +1834,8 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
           cleared={alertTokenCleared} setCleared={setAlertTokenCleared} />}
         {tab === "alerts" && test && <div className={"test-result "+(test.ok?"ok":"err")}>{test.msg}</div>}
 
+        {tab === "prowl" && <ProwlTab f={f} set={set} settings={settings} reload={reload} flash={flash} />}
+
         {tab === "security" && <SecurityTab flash={flash} reload={reload} />}
 
         {tab === "maint" && <>
@@ -1659,6 +1844,13 @@ function SettingsModal({settings, excluded, onPreview, onClose, reload, flash, i
               onChange={e=>set("update_check",e.target.checked)} />
             Check for new versions every 6 hours{!settings.update_check_allowed && " — disabled by IPAM_UPDATE_CHECK"}</label></div>
           {settings.update_check_allowed && <UpdateSourceEditor flash={flash} />}
+          <div className="section-label">Device history</div>
+          <div className="field check"><label>
+            <input type="checkbox" checked={!!f.device_history} onChange={e=>set("device_history",e.target.checked)} />
+            Keep a history of every device: first seen, IP and pool changes, locks, reservations,
+            online / offline, and who changed what. Shows in each device's dialog and under ◷ Activity.</label></div>
+          {f.device_history && <div className="field"><label>Keep history for (days, 0 = forever)</label>
+            <input type="number" min="0" value={f.history_days} onChange={e=>set("history_days",e.target.value)} /></div>}
           <IssuesSettings flash={flash} reload={reload} tokenField={!settings.update_check_allowed} />
           <div className="excluded-block">
             <label>Excluded devices {excluded.length ? `(${excluded.length})` : ""}</label>

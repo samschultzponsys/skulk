@@ -4,6 +4,28 @@ Versions are always `MAJOR.MINOR` with a single-digit minor: `1.0`, `1.1` … `1
 The newest `## x.y` heading below is the version the app reports and the tag the
 GitHub Action publishes the image under — bump it here and nowhere else.
 
+## 2.1 — 2026-12-15
+
+### Added
+- **Device history** (Settings → Maintenance, *on* by default). Every device keeps
+  a timeline: first seen, IP changes, pool moves, locks, reservations, online and
+  offline, renames and edits, deletes and restores, and who did it (you, a sync,
+  auto-sort or the grace period). Open it under **History** in the device dialog.
+  It survives deleting and re-adding a device. Kept for 90 days by default.
+- **Activity** (toolbar, or **⋯** on a phone): recent changes across all devices.
+  Online and offline changes are hidden unless you ask for them.
+- **Prowl mode** (Settings → Prowl, *off* by default). Scans your pools' subnets for
+  addresses in use that the controller doesn't know about: static IPs set on the
+  device, things behind another router, and so on.
+  - Finds are listed at the top of the page with **+ add device** and **ignore**,
+    show on the subnet map, and are never suggested as a free IP.
+  - Runs every 60 minutes by default, or on demand with **Prowl now**.
+  - With `network_mode: host` it also reads MACs (and makers), which catches
+    firewalled phones and PCs.
+  - If nearly a whole subnet answers, which usually means a firewall answers for it,
+    those answers are ignored and the Prowl tab says so.
+- **New alert:** Prowl finds an address in use that no known device explains.
+
 ## 2.0 — 2026-12-15
 
 ### Added

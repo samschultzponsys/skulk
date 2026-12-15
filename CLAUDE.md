@@ -31,6 +31,15 @@ port **20080**. Open items are in `NOTES.md`.
   send nothing". Sends run in a thread so a slow URL never holds up a sync.
 - `app/vendors.py`: MAC maker via `netaddr`'s bundled IEEE list (no network).
   Locally-administered MACs are "Private MAC".
+- `app/history.py`: `device_events` table (label + MAC kept per row, so history
+  survives delete/re-add). `history.record(db, row, kind, detail, actor)`; sync
+  passes `on`/`ts` once per run. `actor()` in app.py = signed-in user, "web", or
+  "sync" outside a request.
+- `app/prowl.py`: optional TCP-connect sweep of pool subnets (/22 or smaller, 4096
+  max) + `/proc/net/arp` for MACs under host networking. Runs in its own thread
+  with its own connection (`start_prowl`), one at a time. Subnets where ≥90%
+  answer without ARP are dropped as "suspect" (firewall reject / proxy). Finds in
+  `prowl_hosts` feed `addresses.address_states` as state "prowl" (counts as used).
 - `app/platforms.py`: one `Platform` subclass per controller. Each `FIELDS` key
   doubles as a settings key, and secret fields are write-only.
 - `app/static/`: `index.html` (the whole UI), `login.html`, `brand.js` (shared

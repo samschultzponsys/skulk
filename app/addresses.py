@@ -6,6 +6,8 @@ addresses to list). An address is:
   used    - actively claimed: online, reserved, locked or added by hand
   recent  - an offline device had it within the grace period (it may come back)
   old     - last used longer ago than that; counts as free
+  prowl   - nobody the controller knows has it, but Prowl mode found something
+            answering there within the grace period; counts as in use
   skip    - in the pool's "keep free" list (gateway, DHCP range, ...). With no
             list, the first usable address of each subnet is assumed to be the
             gateway.
@@ -73,9 +75,9 @@ def _skipped(ip, ranges):
     return any(a <= ip <= b for a, b in ranges)
 
 
-def address_states(devices, active_claim, grace_cutoff):
-    """{ip_int: {"state", "dev", "reserved", "count"}} over every device row.
-    The strongest state wins (used > recent > old)."""
+def address_states(devices, active_claim, grace_cutoff, prowl_hosts=()):
+    """{ip_int: {"state", "dev", "reserved", "count"}} over every device row
+    (plus Prowl finds). The strongest state wins (used > prowl > recent > old)."""
     rank = {"used": 3, "recent": 2, "old": 1}
     out = {}
     for d in devices:
@@ -99,6 +101,19 @@ def address_states(devices, active_claim, grace_cutoff):
         if rank[st] > rank[cur["state"]] or (
                 st == cur["state"] and (d["last_seen"] or 0) > (cur["dev"]["last_seen"] or 0)):
             cur["state"], cur["dev"] = st, d
+    for h in prowl_hosts:
+        if (h["last_seen"] or 0) < grace_cutoff:
+            continue
+        try:
+            ip = int(ipaddress.IPv4Address(h["ip"]))
+        except ValueError:
+            continue
+        cur = out.get(ip)
+        if cur is None:
+            out[ip] = {"state": "prowl", "dev": None, "reserved": False, "count": 0,
+                       "prowl": h}
+        elif cur["state"] != "used":
+            cur["state"], cur["prowl"] = "prowl", h
     return out
 
 
@@ -118,15 +133,16 @@ def usage(nets, states, skips):
     spans = _merge(hosts(n) for n in nets)
     size = sum(b - a + 1 for a, b in spans)
     inside = lambda ip: any(a <= ip <= b for a, b in spans)
-    used = recent = 0
+    used = recent = prowled = 0
     held = set()
     for ip, info in states.items():
-        if info["state"] in ("used", "recent") and inside(ip):
+        if info["state"] in ("used", "prowl", "recent") and inside(ip):
             held.add(ip)
-            if info["state"] == "used":
-                used += 1
-            else:
+            if info["state"] == "recent":
                 recent += 1
+            else:
+                used += 1
+                prowled += info["state"] == "prowl"
     skipped = 0
     for a, b in _merge(skips):
         for sa, sb in spans:
@@ -135,7 +151,7 @@ def usage(nets, states, skips):
                 skipped += hi - lo + 1 - sum(1 for ip in held if lo <= ip <= hi)
     if not size:
         return None
-    return {"size": size, "used": used, "recent": recent, "skipped": skipped,
+    return {"size": size, "used": used, "recent": recent, "skipped": skipped, "prowl": prowled,
             "free": size - used - recent - skipped,
             "pct": round(100 * used / size)}
 
@@ -145,7 +161,7 @@ def free_ips(nets, states, skips, limit=5):
     for net in nets:
         lo, hi = hosts(net)
         for ip in range(lo, hi + 1):
-            if states.get(ip, {}).get("state") in ("used", "recent") or _skipped(ip, skips):
+            if states.get(ip, {}).get("state") in ("used", "prowl", "recent") or _skipped(ip, skips):
                 continue
             s = str(ipaddress.IPv4Address(ip))
             if s not in out:
@@ -180,11 +196,13 @@ def block_map(block, nets, states, skips, name_of):
         info = states.get(ip)
         if ip in edges:
             cell["state"] = "edge"
-        elif info and info["state"] in ("used", "recent"):
+        elif info and info["state"] in ("used", "prowl", "recent"):
             cell["state"] = info["state"]
         elif _skipped(ip, skips):
             cell["state"] = "skip"
-        if info:
+        if info and info.get("prowl") and info["state"] == "prowl":
+            cell["prowl_mac"] = info["prowl"]["mac"] or ""
+        if info and info["dev"] is not None:
             cell["name"] = name_of(info["dev"])
             cell["device_id"] = info["dev"]["id"]
             cell["reserved"] = info["reserved"]

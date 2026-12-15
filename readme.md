@@ -7,8 +7,10 @@ A lightweight, self-hosted IP Address Management tool. Your controller or router
 Technitium) stays the DHCP source of truth. This is the planning and visualization
 layer on top of it: color-coded pools, automatic sorting by subnet, drag-and-drop
 device assignment, duplicate-IP detection, a subnet map with a free-IP finder,
-device makers from MAC addresses, alerts through ntfy or webhooks, a two-way GitHub
-Issues panel, and CSV export so you're never locked to one DHCP server.
+device makers from MAC addresses, alerts through ntfy or webhooks, a history of
+every device, an optional network scan (Prowl mode) for devices the controller
+doesn't know, a two-way GitHub Issues panel, and CSV export so you're never locked
+to one DHCP server.
 
 Stack: Flask + SQLite + React (via CDN, no build step). Single container.
 
@@ -49,7 +51,9 @@ container, copy a backup over `data/ipam.db`, and run the older image tag.
   `IPAM_ISSUES=false`;
 - your OIDC provider, if you use SSO sign-in;
 - your ntfy server or webhook URL, if alerts are on. Alerts carry device names, IPs,
-  MACs and makers.
+  MACs and makers;
+- the addresses in your pools' subnets, if Prowl mode is on (a TCP knock on a few
+  ports of each address; nothing leaves your network).
 
 Device makers are looked up in a list built into the image, so MACs never leave
 the box for that. There is no telemetry and no analytics. The browser loads React and Babel from
@@ -80,7 +84,9 @@ leaves your box. Keep `data/` off any shared or synced location.
     ├── auth.py             # sign-in: LAN/WAN zones, local, OIDC, tokens
     ├── branding.py         # logo style, icon rendering + uploads
     ├── issues.py           # GitHub Issues: two-way sync, outbox, Issues panel API
+    ├── history.py          # device timeline + activity feed
     ├── platforms.py        # one class per sync platform
+    ├── prowl.py            # Prowl mode: optional subnet sweep
     ├── vendors.py          # device maker from the MAC (built-in IEEE list)
     ├── requirements.txt
     └── static/             # index.html, login.html, brand.js, favicon.svg
@@ -196,8 +202,8 @@ Each pool's **edit** dialog has a live preview of its header, plus:
 
 The layout adapts on screens up to 640px wide:
 
-- **Toolbar:** Sync, + Pool and ⚙ stay visible. Issues, CSV export, theme, text size
-  and sign out are in the **⋯** menu.
+- **Toolbar:** Sync, + Pool and ⚙ stay visible. Activity, Issues, CSV export, theme,
+  text size and sign out are in the **⋯** menu.
 - **Device rows** stack as IP with badges and lock, then name, then MAC and maker.
 - **Tap a device** to open it. Touch screens can't drag and drop, so change the
   **Pool** field to move a device. **Delete** is in the same dialog.
@@ -279,6 +285,8 @@ they're as quick as your auto-sync interval.
 - **A pool gets nearly full**: over a percentage you pick (90% by default). Needs
   pool usage on. *Off* by default.
 - **Auto-sync can't reach the controller**, and again when it recovers.
+- **Prowl finds an unknown address**: something answers on an address no known
+  device explains. Needs Prowl mode.
 
 Each thing is sent **once**: a duplicate or an offline device isn't repeated on every
 sync, and fires again only after it has cleared. When you switch alerts on, whatever
@@ -298,6 +306,55 @@ The optional **token** is sent as `Authorization: Bearer <token>` to that URL on
 Like other secrets it's write-only: it never comes back to the browser. **Send
 test** checks the setup with what's in the form. If a send fails during a sync, the
 reason is in the container log; the sync itself carries on.
+
+## Device history & activity
+
+Settings → Maintenance → **Keep a history of every device** (*on* by default).
+
+- **History** in each device's dialog is its timeline, newest first:
+  - first seen, and the IP and pool it showed up with
+  - IP changes and pool moves, with where from and where to
+  - locked / unlocked, reservation added / removed
+  - came online / went offline
+  - renamed, other edits (MAC, hostname, notes), deleted, restored, forgotten
+
+  Each line says **who**: your user name (or *web* without sign-in), *sync*,
+  *auto-sort* or *grace period*. History follows the MAC, so a device you delete and
+  get back keeps its past.
+- **◷ Activity** in the toolbar (in **⋯** on a phone) is the same across all devices.
+  Online / offline changes are hidden by default since they're the noisy ones. Tap
+  a device name to open it.
+- **Keep history for** N days (90 by default, 0 = forever). Older entries are
+  removed hourly. Turning history off stops recording; what's there stays until it
+  ages out.
+
+## Prowl mode
+
+Settings → **Prowl** (*off* by default). Your controller only knows devices that
+talk to it. Prowl mode looks for the rest: static IPs set on the device itself,
+things behind another router, anything that never asks your DHCP server.
+
+- **How it looks:** it knocks on a few common ports (80, 443, 22, 53, 445, 8080, 554
+  and 62078 by default) on every address in each pool's IPv4 subnet. Any answer,
+  even "refused", means something is there. It needs no special permissions.
+- **What it scans:** pool subnets of a `/22` or smaller, up to 4096 addresses per run.
+  Bigger subnets are skipped and listed in the Prowl tab.
+- **When:** every 60 minutes by default (0 = only when you press **Prowl now**). A
+  `/24` usually takes a few seconds.
+- **What you get:** addresses in use that no known device explains are listed at the
+  top of the page. **+ add device** opens a new device with the IP (and MAC, if
+  known) filled in. **ignore** hides it from the list, but the address still counts
+  as in use. On the subnet map these show with a dashed outline, and **Next free**
+  never suggests them. Finds older than the grace period stop counting.
+- **Host networking gives better results.** In `compose.yaml`, add
+  `network_mode: host` to the service and remove the `ports:` section (the app still
+  listens on port 20080). The app then also reads the kernel's ARP table, so it gets
+  each device's MAC and maker, and it catches phones and PCs whose firewall ignores
+  every port.
+- **Firewalls that answer for everything:** a firewall that *rejects* traffic to
+  another VLAN, or a transparent proxy, answers for every address. When 90% or more
+  of a subnet answers and ARP doesn't confirm it, Prowl ignores those answers and
+  says so in the Prowl tab.
 
 ## Auto-sync
 

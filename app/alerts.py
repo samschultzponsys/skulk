@@ -7,6 +7,7 @@ look. Off by default. Checked after every sync:
   watched_offline  a locked or reserved device has been offline for N minutes
   pool_full        a pool's subnet goes over N% used (needs pool usage on)
   sync_failed      auto-sync can't reach the controller (and when it recovers)
+  prowl_unknown    Prowl mode finds an address in use that no known device explains
 
 Each event fires once per change: what was already alerted is kept in the
 `alerts_state` setting, so a duplicate or an offline device isn't repeated on
@@ -23,13 +24,14 @@ from urllib.parse import urlsplit, urlunsplit
 
 import requests
 
-EVENTS = ("new_device", "duplicate_ip", "watched_offline", "pool_full", "sync_failed")
+EVENTS = ("new_device", "duplicate_ip", "watched_offline", "pool_full", "sync_failed",
+          "prowl_unknown")
 DEFAULT = {
     "enabled": False,
     "method": "ntfy",            # ntfy | webhook
     "url": "",
     "events": {"new_device": True, "duplicate_ip": True, "watched_offline": True,
-               "pool_full": False, "sync_failed": True},
+               "pool_full": False, "sync_failed": True, "prowl_unknown": True},
     "offline_minutes": 15,
     "pool_full_pct": 90,
 }
@@ -69,10 +71,10 @@ def load(text):
 # ----------------------------------------------------------------------------
 
 PRIORITY = {"new_device": 3, "duplicate_ip": 4, "watched_offline": 4, "pool_full": 3,
-            "sync_failed": 4, "sync_ok": 2, "test": 3}
+            "sync_failed": 4, "sync_ok": 2, "test": 3, "prowl_unknown": 4}
 TAGS = {"new_device": ["new"], "duplicate_ip": ["warning"], "watched_offline": ["red_circle"],
         "pool_full": ["chart_with_upwards_trend"], "sync_failed": ["x"],
-        "sync_ok": ["white_check_mark"], "test": ["wave"]}
+        "sync_ok": ["white_check_mark"], "test": ["wave"], "prowl_unknown": ["mag"]}
 
 
 def send(cfg, token, event, title, lines, app_name):
@@ -178,8 +180,15 @@ def evaluate(state, cfg, snap, now):
         msgs.append(("pool_full", f"{n} {_plural(n, 'pool')} over {cfg['pool_full_pct']}% full",
                      [snap["pools"][int(p)][0] for p in fresh_full]))
 
+    found = snap.get("prowl", {})
+    fresh_prowl = [ip for ip in found if ip not in set(state.get("prowl", []))]
+    if ev.get("prowl_unknown") and fresh_prowl and not first:
+        n = len(fresh_prowl)
+        msgs.append(("prowl_unknown", f"{n} unknown {_plural(n, 'device')} found by Prowl",
+                     [found[ip] for ip in fresh_prowl]))
+
     new_state = dict(state, base=True, dups=sorted(snap["dups"]), offline=sorted(late | still),
-                     full=sorted(full))
+                     full=sorted(full), prowl=sorted(found))
     return msgs, new_state
 
 
