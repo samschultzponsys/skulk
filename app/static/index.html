@@ -250,6 +250,8 @@
     border: 1px solid var(--accent-2); border-radius: 10px; padding: 10px 14px;
     margin-bottom: 16px; font-size: 0.82em; line-height: 1.5;
   }
+  .moved-banner { border-width: 2px; }
+  .moved-banner a { color: var(--accent-2); font-weight: 700; }
   .filters { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 18px; }
   .filters .search { flex: 1; min-width: 200px; }
   .toggle-btn.active { background: var(--accent-2); border-color: var(--accent-2); color: #14110b; font-weight: 700; }
@@ -894,6 +896,12 @@ function App() {
         )}
       </header>
 
+      <div className="info-banner moved-banner">
+        📦 <b>Skulk is now part of Lanthology</b> and gets no more updates here. Lanthology has everything
+        Skulk does, plus switch ports, SNMP and more (or just IPAM, in its Simple mode).
+        Settings → Environments → <i>Import from Skulk</i> brings your pools, devices and history over.{" "}
+        <a href="https://github.com/samschultzponsys/lanthology#moving-from-skulk" target="_blank" rel="noopener">How to move</a>
+      </div>
       {auth.initial_password && (
         <div className="info-banner">
           🔑 You're signed in with the <b>generated admin password</b> from the container log.{" "}

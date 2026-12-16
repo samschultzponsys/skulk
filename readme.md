@@ -1,3 +1,37 @@
+# ⚠️ Skulk is now Lanthology
+
+> [!IMPORTANT]
+> **This repository is archived. Skulk gets no more updates.**
+> Skulk's IP address manager is now part of **[Lanthology](https://github.com/samschultzponsys/lanthology)**,
+> which has everything Skulk does (pools, the subnet map, free-IP finder, duplicate IPs, device history,
+> Prowl, ntfy alerts, every controller) plus switch ports, SNMP monitoring and per-person access.
+> Its **Simple mode** keeps it as light as Skulk: just IPAM and switch ports, with no sign-in on your LAN.
+
+## Moving to Lanthology (about 5 minutes)
+
+1. **Start Lanthology** next to Skulk, using its
+   [`compose.yaml`](https://github.com/samschultzponsys/lanthology/blob/main/compose.yaml)
+   (image `ghcr.io/samschultzponsys/lanthology`, port **20090**). For a Skulk-like setup, uncomment
+   `LANTHOLOGY_MODE: "simple"` and `LANTHOLOGY_LAN_OPEN: "true"` before the first start.
+2. **Open** `http://<host>:20090`. With `LANTHOLOGY_LAN_OPEN` you're straight in from your LAN;
+   otherwise sign in as `admin` with the password from `docker logs lanthology 2>&1 | grep -A6 "ADMIN SIGN-IN"`.
+3. **Stop Skulk** (`docker compose stop` in its folder) so its database is complete.
+4. In Lanthology: **Settings → Environments → Import from Skulk**, and pick `data/ipam.db` from
+   Skulk's folder (or a copy from `data/backups`). Choose *A new environment*, or the UniFi console
+   you already added there. Pools, devices, notes, locks, deleted devices, history, Prowl finds,
+   sync options and your controller's settings come over.
+5. **Prowl** needs host networking for MAC addresses, as before: see the end of Lanthology's
+   `compose.yaml`.
+6. When everything's there, remove Skulk: `docker compose down` and delete its folder.
+
+Not carried over: Skulk's sign-in users, branding and GitHub Issues panel. Set those up in
+Lanthology (Settings → Sign-in, Branding, and the Feedback board with GitHub sync).
+Full guide: [Moving from Skulk](https://github.com/samschultzponsys/lanthology#moving-from-skulk).
+
+---
+
+*The rest of this page describes Skulk as it was.*
+
 # Skulk
 
 *IP tracking & mapping for your network.*

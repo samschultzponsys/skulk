@@ -4,6 +4,13 @@ Versions are always `MAJOR.MINOR` with a single-digit minor: `1.0`, `1.1` … `1
 The newest `## x.y` heading below is the version the app reports and the tag the
 GitHub Action publishes the image under — bump it here and nowhere else.
 
+## 2.3 — 2026-12-16
+
+### Changed
+- **Skulk is now part of Lanthology**, and this is its last release. A banner at the top says so
+  and links to the move: in Lanthology, Settings → Environments → *Import from Skulk* brings your
+  pools, devices and history over. See the readme.
+
 ## 2.2 — 2026-12-16
 
 ### Security
