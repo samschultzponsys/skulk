@@ -4,6 +4,14 @@ Versions are always `MAJOR.MINOR` with a single-digit minor: `1.0`, `1.1` … `1
 The newest `## x.y` heading below is the version the app reports and the tag the
 GitHub Action publishes the image under — bump it here and nowhere else.
 
+## 2.2 — 2026-12-16
+
+### Security
+- The sign-in cookie is no longer sent with scripts, styles, fonts and icons. Proxies that cache
+  those files (like Nginx Proxy Manager's *Cache Assets*) could otherwise keep one person's cookie
+  and hand it to the next visitor. NPM keeps copies apart per cookie, so this is a precaution
+  for other caches; any response that does set the cookie now tells caches not to keep it.
+
 ## 2.1 — 2026-12-15
 
 ### Added

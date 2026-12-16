@@ -54,6 +54,7 @@ from urllib.parse import urlencode, urlsplit, urlunsplit, parse_qsl
 
 import requests
 from flask import g, jsonify, redirect, request, session
+from flask.sessions import SecureCookieSessionInterface
 from werkzeug.security import check_password_hash, generate_password_hash
 
 METHODS = ("none", "local", "oidc", "token")
@@ -81,6 +82,27 @@ PUBLIC_PATHS = {"/login", "/api/login", "/api/logout", "/api/auth/config", "/fav
                 "/api/branding", "/api/fonts.css", "/healthz", "/manifest.webmanifest",
                 "/auth/oidc/login", "/auth/oidc/callback"}
 PUBLIC_PREFIXES = ("/static/", "/fonts/", "/icon/")
+
+# Files a shared cache may keep and hand to anyone. Reverse proxies cache these by extension
+# (Nginx Proxy Manager's "Cache Assets" ignores Set-Cookie and Cache-Control and stores the whole
+# response, cookie included), so the session cookie is never sent on them: before 2.2 it rode on
+# every script and icon, and the next visitor was signed in as whoever had loaded it.
+ASSET_RE = re.compile(r"\.(css|js|mjs|map|jpe?g|gif|png|webp|avif|bmp|woff2?|eot|ttf|otf|svg|ico|webmanifest)$", re.I)
+
+
+def is_asset(path):
+    return path.startswith(PUBLIC_PREFIXES) or bool(ASSET_RE.search(path)) or path == "/icon/favicon"
+
+
+class _Sessions(SecureCookieSessionInterface):
+    """Flask's signed-cookie sessions, minus the cookie on cacheable files."""
+
+    def save_session(self, app, sess, response):
+        if is_asset(request.path):
+            return
+        super().save_session(app, sess, response)
+        if "Set-Cookie" in response.headers:
+            response.headers["Cache-Control"] = "private, no-store"
 
 _DB_PATH = None
 _APP = None
@@ -745,6 +767,7 @@ def _editor_required():
 def init_app(app):
     global _APP
     _APP = app
+    app.session_interface = _Sessions()
 
     @app.before_request
     def _gate():

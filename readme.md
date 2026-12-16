@@ -630,6 +630,8 @@ signing out lands there too, so you don't bounce straight back into SSO.
 4. If you only ever reach the app over HTTPS, tick *HTTPS-only cookie*.
 5. Open Settings → Security from outside (for example, on your phone with Wi-Fi
    off) and check that it shows your public IP and **WAN**.
+6. Asset caching in the proxy (NPM's *Cache Assets*) is fine: the sign-in cookie is
+   never sent with scripts, styles, fonts or icons, so a cache can't hand it to anyone else.
 
 Don't port-forward 20080 straight from your router. With Docker's userland proxy,
 every connection can appear to come from the Docker gateway (a private address),
